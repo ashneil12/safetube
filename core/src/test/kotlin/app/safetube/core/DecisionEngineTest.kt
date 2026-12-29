@@ -336,4 +336,139 @@ class DecisionEngineTest {
         assertEquals(0, text.calls)
     }
 
+
+    @Test
+    fun `cached watch video with remembered metadata skips oEmbed and still enforces blocklists`() {
+        val store = InMemoryVerdictStore()
+        val fake = FakeClassifier(mapOf(bus.id to 0.05))
+        var oembedCalls = 0
+        val fetcher = MetadataFetcher { id ->
+            oembedCalls++
+            VideoInfo(id, "Fetched title", "Fetched channel")
+        }
+        val checker = DecisionEngine(store, { fake }, fetcher)
+
+        // First seen on the feed with full metadata: AI caches both score and metadata.
+        assertEquals(Verdict.ALLOW, checker.decide(listOf(bus), aiSettings).single().verdict)
+        assertEquals(1, fake.calls)
+        assertEquals(0, oembedCalls)
+
+        // Opened on the watch page with blank title: must reuse cached score + metadata with 0 oEmbed calls.
+        val watchDecision = checker.decide(listOf(VideoInfo(bus.id)), aiSettings).single()
+        assertEquals(Verdict.ALLOW, watchDecision.verdict)
+        assertEquals(1, fake.calls)
+        assertEquals(0, oembedCalls)
+
+        // If parent later blocks that channel or keyword, remembered metadata still catches it offline.
+        val blockedChannel = checker.decide(listOf(VideoInfo(bus.id)), aiSettings.copy(blockedChannels = listOf(bus.channel))).single()
+        assertEquals(Verdict.BLOCK, blockedChannel.verdict)
+        assertEquals(DecisionSource.CHANNEL, blockedChannel.source)
+        assertEquals(0, oembedCalls)
+    }
+
+    @Test
+    fun `blank-title cached video without remembered metadata still fetches oEmbed when blocklists are active`() {
+        val store = InMemoryVerdictStore()
+        val settings = aiSettings.copy(blockedKeywords = listOf("spooky"))
+        // Simulate a legacy cached score with no stored metadata row.
+        store.scores["${settings.aiConfigHash()}/${bus.id}"] = Score(bus.id, 0.01, "ok")
+        var oembedCalls = 0
+        val fetcher = MetadataFetcher { id ->
+            oembedCalls++
+            VideoInfo(id, "Spooky Halloween Remix", "Some Channel")
+        }
+        val checker = DecisionEngine(store, { FakeClassifier(emptyMap()) }, fetcher)
+        val d = checker.decide(listOf(VideoInfo(bus.id)), settings).single()
+        assertEquals(1, oembedCalls)
+        assertEquals(Verdict.BLOCK, d.verdict)
+        assertEquals(DecisionSource.KEYWORD, d.source)
+    }
+
+    @Test
+    fun `local cached decisions emit before oEmbed network fetch completes`() {
+        val store = InMemoryVerdictStore()
+        val fake = FakeClassifier(mapOf(bus.id to 0.05))
+        val emitted = ArrayList<List<String>>()
+        val fetcher = MetadataFetcher { id ->
+            Thread.sleep(60)
+            VideoInfo(id, "Fetched video", "Some Channel")
+        }
+        val checker = DecisionEngine(store, { fake }, fetcher)
+        checker.decide(listOf(bus), aiSettings) // warm cache for bus
+
+        checker.decide(listOf(VideoInfo("FRESH000001"), bus), aiSettings) { part ->
+            synchronized(emitted) { emitted += part.map { it.id } }
+        }
+        assertTrue(emitted.size >= 2)
+        assertEquals(listOf(bus.id), emitted.first())
+    }
+
+    @Test
+    fun `bounded Clef groups run in parallel when aiPool is provided`() {
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        try {
+            val clef = ProviderConfig(ProviderType.CLEF, apiKey = "key", accountId = "acct")
+            val settings = FilterSettings(rules = "Hide scary videos", provider = clef)
+            val videos = (1..9).map { i ->
+                VideoInfo(
+                    id = "CLEFVID000$i",
+                    title = "Kids Song Number $i " + "a".repeat(120),
+                    channel = "Happy Channel $i",
+                    context = "Friendly educational song " + "b".repeat(120),
+                )
+            }
+            val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+            val maxConcurrent = java.util.concurrent.atomic.AtomicInteger(0)
+            val classifier = DecisionModelClassifier(clef, endpointOverride = "https://example.invalid") { _, _, body ->
+                val cur = inFlight.incrementAndGet()
+                maxConcurrent.accumulateAndGet(cur, ::maxOf)
+                Thread.sleep(80)
+                inFlight.decrementAndGet()
+                val req = org.json.JSONObject(body)
+                val qs = req.getJSONObject("questions")
+                val answers = org.json.JSONObject()
+                qs.keys().forEachRemaining { k -> answers.put(k, org.json.JSONObject().put("noul", 0.05)) }
+                Http.Response(200, org.json.JSONObject().put("answers", answers).toString())
+            }
+            val checker = DecisionEngine(InMemoryVerdictStore(), { classifier }, null, batchSize = 8, aiPool = pool)
+            val out = checker.decide(videos, settings)
+            assertEquals(9, out.size)
+            assertTrue(out.all { it.verdict == Verdict.ALLOW })
+            assertTrue(maxConcurrent.get() >= 2, "Expected Clef sub-groups to run in parallel, maxConcurrent=${maxConcurrent.get()}")
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `blank-title watch check still calls oEmbed when cached metadata lacks blocked channelId`() {
+        val store = InMemoryVerdictStore()
+        val settingsBefore = FilterSettings(rules = "Hide scary", provider = aiSettings.provider)
+        val sparseCard = VideoInfo(bus.id, title = "Cartoon clip", channel = "Sketchy", channelId = "")
+        val initial = DecisionEngine(store, { FakeClassifier(mapOf(bus.id to 0.05)) }, metadata = null)
+        assertEquals(Verdict.ALLOW, initial.decide(listOf(sparseCard), settingsBefore).single().verdict)
+
+        // Parent later blocks @sketchychannel; cached metadata has title+channel but blank channelId.
+        var oembedCalls = 0
+        val fetcher = MetadataFetcher { id ->
+            oembedCalls++
+            VideoInfo(id, title = "Cartoon clip", channel = "Sketchy", channelId = "@sketchychannel")
+        }
+        val settingsAfter = settingsBefore.copy(blockedChannels = listOf("@sketchychannel"))
+        val watchEngine = DecisionEngine(store, { FakeClassifier(mapOf(bus.id to 0.05)) }, metadata = fetcher)
+        val d = watchEngine.decide(listOf(VideoInfo(bus.id)), settingsAfter).single()
+        assertEquals(1, oembedCalls)
+        assertEquals(Verdict.BLOCK, d.verdict)
+        assertEquals(DecisionSource.CHANNEL, d.source)
+    }
+
+    @Test
+    fun `verdict store metadata merge preserves previously stored channelId`() {
+        val store = InMemoryVerdictStore()
+        val hash = FilterSettings(rules = "Hide scary", provider = aiSettings.provider).aiConfigHash()
+        store.saveScore(Score(bus.id, 0.1, "ok"), hash, VideoInfo(bus.id, "Song", "Good Channel", channelId = "@goodchannel"))
+        store.saveScore(Score(bus.id, 0.1, "ok"), hash, VideoInfo(bus.id, "Song", "Good Channel", channelId = ""))
+        val cached = store.cachedVideoInfo(bus.id)
+        assertEquals("@goodchannel", cached?.channelId)
+    }
 }

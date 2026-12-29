@@ -11,6 +11,7 @@ public enum Http {
         let c = URLSessionConfiguration.ephemeral
         c.httpCookieStorage = nil
         c.urlCache = nil
+        c.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: c)
     }()
 

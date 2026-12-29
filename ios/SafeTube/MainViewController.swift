@@ -26,7 +26,21 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         q.qualityOfService = .userInitiated
         return q
     }()
+    /// Dedicated fast lane for active watch-page checks so they never queue behind feed batches.
+    private let priorityQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 2
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    private let priorityAiPool: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 2
+        q.qualityOfService = .userInitiated
+        return q
+    }()
     private lazy var engine = DecisionEngine(store, batchSize: 8, aiPool: aiPool)
+    private lazy var priorityEngine = DecisionEngine(store, batchSize: 4, aiPool: priorityAiPool)
 
     private var webView: WKWebView!
     private let cover = UIView()
@@ -207,7 +221,9 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     deinit {
         bridgeQueue.cancelAllOperations()
+        priorityQueue.cancelAllOperations()
         aiPool.cancelAllOperations()
+        priorityAiPool.cancelAllOperations()
     }
 
     // ------------------------------------------------------------------ page scripts
@@ -227,6 +243,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
               window.SafeTubeAndroid = {
                 config: function () { return cfg; },
                 submit: function (json) { post({ kind: 'submit', json: String(json) }); },
+                submitPriority: function (json) { post({ kind: 'submitPriority', json: String(json) }); },
                 block: function (json) { post({ kind: 'block', json: String(json) }); },
                 openParent: function () { post({ kind: 'openParent' }); },
                 watched: function (json) { post({ kind: 'watched', json: String(json) }); }
@@ -259,7 +276,8 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
               MainViewController.isYouTubeHost(message.frameInfo.securityOrigin.host),
               let body = message.body as? [String: Any] else { return }
         switch JSON.optString(body, "kind") {
-        case "submit": submit(JSON.optString(body, "json"))
+        case "submit": submit(JSON.optString(body, "json"), priority: false)
+        case "submitPriority": submit(JSON.optString(body, "json"), priority: true)
         case "block": block(JSON.optString(body, "json"))
         case "openParent": openParent()
         case "watched": watched(JSON.optString(body, "json"))
@@ -283,7 +301,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         DispatchQueue.global(qos: .utility).async { store.recordWatched(entry) }
     }
 
-    private func submit(_ json: String) {
+    private func submit(_ json: String, priority: Bool = false) {
         let videos = MainViewController.parseVideos(json)
         if videos.isEmpty { return }
         let settings = prefs.filterSettings()
@@ -291,8 +309,9 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let failureRevision = aiFailureRevision
         let forceFresh = aiUnavailable
         let generation = pageGeneration
-        let engine = self.engine
-        bridgeQueue.addOperation { [weak self] in
+        let engine = priority ? self.priorityEngine : self.engine
+        let queue = priority ? self.priorityQueue : self.bridgeQueue
+        queue.addOperation { [weak self] in
             let deliver: ([Decision], Bool, Bool) -> Void = { decisions, recoveredByProbe, failedProbe in
                 DispatchQueue.main.async {
                     guard let self = self, self.prefs.version == version, self.pageGeneration == generation else { return }

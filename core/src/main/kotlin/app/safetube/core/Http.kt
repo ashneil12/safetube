@@ -32,9 +32,10 @@ object Http {
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
             return Response(code, text)
         } catch (e: IOException) {
-            throw ClassifierException("Network error talking to $url: ${e.message}", e)
-        } finally {
+            // Only tear down the socket on failure; closing the drained stream normally lets
+            // HttpURLConnection reuse the persistent HTTP/1.1 keep-alive connection.
             conn.disconnect()
+            throw ClassifierException("Network error talking to $url: ${e.message}", e)
         }
     }
 }

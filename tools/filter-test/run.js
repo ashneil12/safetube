@@ -358,6 +358,7 @@ function check(name, cond) {
   }
   await require('./watch-paths')({ browser, base, filter: FILTER, check });
   await require('./demand')({ browser, base, filter: FILTER, check });
+  await require('./priority')({ browser, base, filter: FILTER, check });
   await browser.close();
   server.close();
   console.log(failures ? `\n${failures} check(s) failed` : '\nAll checks passed');

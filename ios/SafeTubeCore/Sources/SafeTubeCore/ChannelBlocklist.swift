@@ -26,6 +26,8 @@ public final class ChannelBlocklist {
     }
 
     public var isEmpty: Bool { ids.isEmpty && names.isEmpty }
+    public var hasIds: Bool { !ids.isEmpty }
+    public var hasNames: Bool { !names.isEmpty }
 
     static let handle = Re.make("@[A-Za-z0-9._-]{1,100}")
     static let channelId = Re.make("UC[A-Za-z0-9_-]{22}")
