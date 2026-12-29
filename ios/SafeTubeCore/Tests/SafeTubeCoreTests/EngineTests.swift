@@ -784,6 +784,45 @@ final class PerformanceAndParityTests: XCTestCase {
         XCTAssertTrue(out.allSatisfy { $0.verdict == .allow })
         XCTAssertGreaterThanOrEqual(maxConcurrent, 2)
     }
+
+    func testBlankTitleWatchCheckCallsOEmbedWhenCachedMetadataLacksBlockedChannelId() {
+        let store = InMemoryVerdictStore()
+        let settingsBefore = FilterSettings(rules: "Hide scary", provider: ai)
+        let sparseCard = VideoInfo(bus.id, "Cartoon clip", "Sketchy", channelId: "")
+        let initial = DecisionEngine(store, classifierFactory: { _ in FakeClassifier([bus.id: 0.05]) }, metadata: nil)
+        XCTAssertEqual(initial.decide([sparseCard], settingsBefore).first?.verdict, .allow)
+
+        var oembedCalls = 0
+        let fetcher = ClosureFetcher { id in
+            oembedCalls += 1
+            return VideoInfo(id, "Cartoon clip", "Sketchy", channelId: "@sketchychannel")
+        }
+        var settingsAfter = settingsBefore
+        settingsAfter.blockedChannels = ["@sketchychannel"]
+        let watchEngine = DecisionEngine(store, classifierFactory: { _ in FakeClassifier([bus.id: 0.05]) }, metadata: fetcher)
+        let d = watchEngine.decide([VideoInfo(bus.id)], settingsAfter).first
+        XCTAssertEqual(oembedCalls, 1)
+        XCTAssertEqual(d?.verdict, .block)
+        XCTAssertEqual(d?.source, .channel)
+    }
+
+    func testVerdictStoreMetadataMergePreservesPreviouslyStoredChannelId() {
+        let store = InMemoryVerdictStore()
+        let hash = FilterSettings(rules: "Hide scary", provider: ai).aiConfigHash()
+        store.saveScore(Score(bus.id, 0.1, "ok"), configHash: hash, video: VideoInfo(bus.id, "Song", "Good Channel", channelId: "@goodchannel"))
+        store.saveScore(Score(bus.id, 0.1, "ok"), configHash: hash, video: VideoInfo(bus.id, "Song", "Good Channel", channelId: ""))
+        XCTAssertEqual(store.cachedVideoInfo(bus.id)?.channelId, "@goodchannel")
+    }
+
+    func testOnlyShowWithNoEnabledCheckerFlagsCheckerFailedOnBlankTitle() {
+        let store = InMemoryVerdictStore()
+        let settings = FilterSettings(allowedContent: "Education")
+        let engine = DecisionEngine(store, classifierFactory: { _ in nil }, metadata: nil)
+        let d = engine.decide([VideoInfo(bus.id)], settings).first
+        XCTAssertEqual(d?.verdict, .unknown)
+        XCTAssertEqual(d?.source, .error)
+        XCTAssertEqual(d?.checkerFailed, true)
+    }
 }
 
 private struct ClosureFetcher: MetadataFetcher {

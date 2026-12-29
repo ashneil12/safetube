@@ -141,6 +141,14 @@ class DecisionEngine(
                 needMetadata += raw
                 continue
             }
+            val missingChannelIdentity = (channels.hasIds && v.channelId.isBlank()) ||
+                (channels.hasNames && v.channel.isBlank())
+            if (raw.title.isBlank() && channels.match(v) == null && missingChannelIdentity) {
+                // Cached metadata lacked the channel field needed by the active channel blocklist:
+                // fetch authoritative oEmbed metadata instead of risking a blocklist bypass.
+                needMetadata += v
+                continue
+            }
             evaluateResolved(v, decisions)
         }
 

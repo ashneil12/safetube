@@ -26,10 +26,21 @@ class InMemoryVerdictStore : VerdictStore {
     val hidden = ArrayList<Pair<VideoInfo, Decision>>()
     val metadata = HashMap<String, VideoInfo>()
 
+    private fun remember(video: VideoInfo) {
+        if (video.title.isBlank()) return
+        val prev = metadata[video.id]
+        metadata[video.id] = if (prev == null) video else video.copy(
+            title = video.title.ifBlank { prev.title },
+            channel = video.channel.ifBlank { prev.channel },
+            channelId = video.channelId.ifBlank { prev.channelId },
+            context = video.context.ifBlank { prev.context },
+        )
+    }
+
     @Synchronized override fun cachedScore(id: String, configHash: String) = scores["$configHash/$id"]
     @Synchronized override fun saveScore(score: Score, configHash: String, video: VideoInfo) {
         scores["$configHash/${score.id}"] = score
-        if (video.title.isNotBlank()) metadata[video.id] = video
+        remember(video)
     }
     @Synchronized override fun override(id: String) = overrides[id]
     @Synchronized override fun setOverride(id: String, verdict: Verdict?) {
@@ -37,7 +48,7 @@ class InMemoryVerdictStore : VerdictStore {
     }
     @Synchronized override fun recordHidden(video: VideoInfo, decision: Decision) {
         hidden += video to decision
-        if (video.title.isNotBlank()) metadata[video.id] = video
+        remember(video)
     }
     @Synchronized override fun cachedVideoInfo(id: String): VideoInfo? = metadata[id]
 }

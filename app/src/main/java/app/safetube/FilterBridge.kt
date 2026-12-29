@@ -122,7 +122,7 @@ class FilterBridge(
             var hadFailure = false
             var hadFreshAi = false
             val send: (List<Decision>) -> Unit = { decisions ->
-                val locked = synchronized(stateLock) {
+                synchronized(stateLock) {
                     if (version == prefs.version && generation == pageGeneration) {
                         hadFreshAi = hadFreshAi || decisions.any { it.freshAi }
                         // Only a checker that is down pauses YouTube; one unreadable video just stays hidden.
@@ -135,7 +135,6 @@ class FilterBridge(
                             }
                         }
                     }
-                    aiUnavailable
                 }
                 if (version == prefs.version && generation == pageGeneration) {
                     decisions.firstOrNull { it.checkerFailed }?.let { onAiError(it.reason) }
@@ -144,8 +143,11 @@ class FilterBridge(
                     decisions.forEach { result.put(it.id, it.verdict.wire) }
                     main.post {
                         if (version == prefs.version && generation == pageGeneration) {
+                            // Read aiUnavailable on the main thread right before IPC so an older
+                            // worker batch cannot overwrite a newer outage lock with stale false.
+                            val currentLocked = synchronized(stateLock) { aiUnavailable }
                             webView.evaluateJavascript(
-                                "window.__safetube && (window.__safetube.setAiUnavailable($locked), window.__safetube.apply($result))",
+                                "window.__safetube && (window.__safetube.setAiUnavailable($currentLocked), window.__safetube.apply($result))",
                                 null,
                             )
                         }

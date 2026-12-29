@@ -434,9 +434,41 @@ class DecisionEngineTest {
             val out = checker.decide(videos, settings)
             assertEquals(9, out.size)
             assertTrue(out.all { it.verdict == Verdict.ALLOW })
-            assertTrue("Expected Clef sub-groups to run in parallel, maxConcurrent=${maxConcurrent.get()}", maxConcurrent.get() >= 2)
+            assertTrue(maxConcurrent.get() >= 2, "Expected Clef sub-groups to run in parallel, maxConcurrent=${maxConcurrent.get()}")
         } finally {
             pool.shutdownNow()
         }
+    }
+
+    @Test
+    fun `blank-title watch check still calls oEmbed when cached metadata lacks blocked channelId`() {
+        val store = InMemoryVerdictStore()
+        val settingsBefore = FilterSettings(rules = "Hide scary", provider = ai)
+        val sparseCard = VideoInfo(bus.id, title = "Cartoon clip", channel = "Sketchy", channelId = "")
+        val initial = DecisionEngine(store, { FakeClassifier(mapOf(bus.id to 0.05)) }, metadata = null)
+        assertEquals(Verdict.ALLOW, initial.decide(listOf(sparseCard), settingsBefore).single().verdict)
+
+        // Parent later blocks @sketchychannel; cached metadata has title+channel but blank channelId.
+        var oembedCalls = 0
+        val fetcher = MetadataFetcher { id ->
+            oembedCalls++
+            VideoInfo(id, title = "Cartoon clip", channel = "Sketchy", channelId = "@sketchychannel")
+        }
+        val settingsAfter = settingsBefore.copy(blockedChannels = listOf("@sketchychannel"))
+        val watchEngine = DecisionEngine(store, { FakeClassifier(mapOf(bus.id to 0.05)) }, metadata = fetcher)
+        val d = watchEngine.decide(listOf(VideoInfo(bus.id)), settingsAfter).single()
+        assertEquals(1, oembedCalls)
+        assertEquals(Verdict.BLOCK, d.verdict)
+        assertEquals(DecisionSource.CHANNEL, d.source)
+    }
+
+    @Test
+    fun `verdict store metadata merge preserves previously stored channelId`() {
+        val store = InMemoryVerdictStore()
+        val hash = FilterSettings(rules = "Hide scary", provider = ai).aiConfigHash()
+        store.saveScore(Score(bus.id, 0.1, "ok"), hash, VideoInfo(bus.id, "Song", "Good Channel", channelId = "@goodchannel"))
+        store.saveScore(Score(bus.id, 0.1, "ok"), hash, VideoInfo(bus.id, "Song", "Good Channel", channelId = ""))
+        val cached = store.cachedVideoInfo(bus.id)
+        assertEquals("@goodchannel", cached?.channelId)
     }
 }

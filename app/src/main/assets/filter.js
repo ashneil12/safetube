@@ -517,10 +517,10 @@
     var seenId = Object.create(null);
     for (var i = 0; i < candidates.length; i++) {
       var c = candidates[i];
-      if (seenId[c.id]) continue;
-      if (!needsCheck(c.id, false, now)) { seenId[c.id] = true; continue; }
+      if (seenId[c.id] === 'visible') continue;
+      if (!needsCheck(c.id, false, now)) { seenId[c.id] = 'visible'; continue; }
       var existing = queuedVisible[c.id] || queuedPrefetch[c.id];
-      if (existing && existing.title && !c.isCard) { seenId[c.id] = true; continue; }
+      if (existing && existing.title && !c.isCard && seenId[c.id] === 'visible') continue;
       var rect = measureRect(c.el);
       var target = c.el;
       if (!isNearRect(rect, vp)) {
@@ -536,7 +536,9 @@
           continue;
         }
       }
-      seenId[c.id] = true;
+      var visible = isOnScreenRect(rect, vp);
+      if (seenId[c.id] && !visible) continue;
+      seenId[c.id] = visible ? 'visible' : 'near';
       var cardEl = c.isCard ? c.el : (c.el.closest(CARD_SEL) || c.el);
       need(describe(cardEl, c.link || c.el, c.id), false, target, rect, vp);
     }
@@ -1100,12 +1102,18 @@
   }
 
   function setAiUnavailable(value) {
-    aiUnavailable = !!value;
-    if (aiUnavailable) lockPage();
-    else {
-      document.documentElement.removeAttribute('data-st-ai-unavailable');
-      removeOverlay(); scan();
+    var next = !!value;
+    if (next) {
+      aiUnavailable = true;
+      lockPage();
+      return;
     }
+    var wasLocked = aiUnavailable || document.documentElement.hasAttribute('data-st-ai-unavailable') || overlayFor === 'ai-unavailable';
+    aiUnavailable = false;
+    if (!wasLocked) return;
+    document.documentElement.removeAttribute('data-st-ai-unavailable');
+    removeOverlay();
+    scan();
   }
   // Block clicks and key activation behind the safety wall, including synthetic navigation controls.
   ['click', 'keydown', 'pointerdown', 'touchstart'].forEach(function (type) {
@@ -1204,7 +1212,7 @@
     };
   });
   // Belt and braces: YouTube sometimes swaps content without mutations we can see.
-  setInterval(function () { if (!document.hidden) scanViewport(); }, 1500);
+  setInterval(function () { if (!document.hidden) scan(); }, 1500);
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { scan(); });
   scan();
 })();

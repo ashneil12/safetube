@@ -116,6 +116,10 @@ public final class DecisionEngine {
                 target[v.id] = Decision(v.id, .allow, .noRules)
                 return
             }
+            if !settings.provider.isAiEnabled && !settings.fallbackProvider.isAiEnabled {
+                target[v.id] = Decision(v.id, .unknown, .error, reason: "AI rules require a configured checker", checkerFailed: true)
+                return
+            }
             if !forceFresh, let cached = store.cachedScore(v.id, configHash: hash) {
                 target[v.id] = fromScore(cached, settings.strictness)
                 return
@@ -147,13 +151,22 @@ public final class DecisionEngine {
                         decisions[v.id] = Decision(v.id, .allow, .noRules)
                         continue
                     }
-                    if !forceFresh, let cached = store.cachedScore(v.id, configHash: hash) {
+                    if !forceFresh, (settings.provider.isAiEnabled || settings.fallbackProvider.isAiEnabled),
+                       let cached = store.cachedScore(v.id, configHash: hash) {
                         byIdLock.lock(); byId[v.id] = v; byIdLock.unlock()
                         decisions[v.id] = fromScore(cached, settings.strictness)
                         continue
                     }
                 }
                 needMetadata.append(raw)
+                continue
+            }
+            let missingChannelIdentity = (channels.hasIds && v.channelId.isBlank) ||
+                (channels.hasNames && v.channel.isBlank)
+            if raw.title.isBlank && channels.match(v) == nil && missingChannelIdentity {
+                // Cached metadata lacked the channel field needed by the active channel blocklist:
+                // fetch authoritative oEmbed metadata instead of risking a blocklist bypass.
+                needMetadata.append(v)
                 continue
             }
             evaluateResolved(v, into: &decisions)

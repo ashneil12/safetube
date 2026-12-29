@@ -34,11 +34,26 @@ public final class InMemoryVerdictStore: VerdictStore {
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
+    private func remember(_ video: VideoInfo) {
+        guard !video.title.isBlank else { return }
+        if let prev = metadata[video.id] {
+            metadata[video.id] = VideoInfo(
+                video.id,
+                video.title.isBlank ? prev.title : video.title,
+                video.channel.isBlank ? prev.channel : video.channel,
+                context: video.context.isBlank ? prev.context : video.context,
+                channelId: video.channelId.isBlank ? prev.channelId : video.channelId
+            )
+        } else {
+            metadata[video.id] = video
+        }
+    }
+
     public func cachedScore(_ id: String, configHash: String) -> Score? { locked { scores["\(configHash)/\(id)"] } }
     public func saveScore(_ score: Score, configHash: String, video: VideoInfo) {
         locked {
             scores["\(configHash)/\(score.id)"] = score
-            if !video.title.isBlank { metadata[video.id] = video }
+            remember(video)
         }
     }
     public func parentOverride(_ id: String) -> Verdict? { locked { overrides[id] } }
@@ -46,7 +61,7 @@ public final class InMemoryVerdictStore: VerdictStore {
     public func recordHidden(_ video: VideoInfo, _ decision: Decision) {
         locked {
             hidden.append((video, decision))
-            if !video.title.isBlank { metadata[video.id] = video }
+            remember(video)
         }
     }
     public func cachedVideoInfo(_ id: String) -> VideoInfo? { locked { metadata[id] } }

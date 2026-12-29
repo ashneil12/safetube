@@ -28,6 +28,8 @@ class ChannelBlocklist(entries: List<String>) {
     }
 
     val isEmpty: Boolean get() = ids.isEmpty() && names.isEmpty()
+    val hasIds: Boolean get() = ids.isNotEmpty()
+    val hasNames: Boolean get() = names.isNotEmpty()
 
     companion object {
         private val HANDLE = Regex("@[A-Za-z0-9._-]{1,100}")

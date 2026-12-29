@@ -189,12 +189,27 @@ final class SqliteVerdictStore: VerdictStore {
 
     private func rememberMetadata(_ video: VideoInfo) {
         lock.lock(); defer { lock.unlock() }
-        if !video.title.isBlank {
+        let existing = metadataCache[video.id] ?? query("SELECT title, channel, channelId, description FROM metadata WHERE id = ?", [video.id]) { s in
+            VideoInfo(video.id, text(s, 0), text(s, 1), context: text(s, 3), channelId: text(s, 2))
+        }.first
+        let merged: VideoInfo
+        if let prev = existing {
+            merged = VideoInfo(
+                video.id,
+                video.title.isBlank ? prev.title : video.title,
+                video.channel.isBlank ? prev.channel : video.channel,
+                context: video.context.isBlank ? prev.context : video.context,
+                channelId: video.channelId.isBlank ? prev.channelId : video.channelId
+            )
+        } else {
+            merged = video
+        }
+        if !merged.title.isBlank {
             if metadataCache.count >= SqliteVerdictStore.maxMemCache { metadataCache.removeAll(keepingCapacity: true) }
-            metadataCache[video.id] = video
+            metadataCache[merged.id] = merged
         }
         run("INSERT OR REPLACE INTO metadata (id, title, channel, channelId, description) VALUES (?, ?, ?, ?, ?)",
-            [video.id, video.title, video.channel, video.channelId, video.context])
+            [merged.id, merged.title, merged.channel, merged.channelId, merged.context])
         metadataWritesSincePrune += 1
         if metadataWritesSincePrune >= 50 {
             metadataWritesSincePrune = 0
