@@ -48,6 +48,8 @@ class MainActivity : Activity() {
     private lateinit var bridge: FilterBridge
     /** AI batches and title look-ups run side by side here so a page fills in faster. */
     private val aiPool = Executors.newFixedThreadPool(4)
+    /** Dedicated pool for active watch-page checks so they never wait behind feed batches. */
+    private val priorityAiPool = Executors.newFixedThreadPool(2)
     private lateinit var cover: View
     private lateinit var root: FrameLayout
     private var filterScript: String = ""
@@ -123,7 +125,11 @@ class MainActivity : Activity() {
             WebSettingsCompat.setRequestedWithHeaderOriginAllowList(webView.settings, emptySet())
         }
 
-        bridge = FilterBridge(webView, prefs, DecisionEngine(store, batchSize = 8, aiPool = aiPool), ::showAiError, ::onBlockRequest, ::openParent, store::recordWatched)
+        bridge = FilterBridge(
+            webView, prefs, DecisionEngine(store, batchSize = 8, aiPool = aiPool),
+            ::showAiError, ::onBlockRequest, ::openParent, store::recordWatched,
+            priorityEngine = DecisionEngine(store, batchSize = 4, aiPool = priorityAiPool),
+        )
         webView.addJavascriptInterface(bridge, "SafeTubeAndroid")
 
         // Best case: the filter is in place before YouTube's own scripts run, so nothing unchecked
@@ -249,6 +255,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         bridge.shutdown()
         aiPool.shutdownNow()
+        priorityAiPool.shutdownNow()
         webView.destroy()
         super.onDestroy()
     }

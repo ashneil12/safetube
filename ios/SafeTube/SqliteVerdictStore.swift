@@ -25,9 +25,15 @@ final class SqliteVerdictStore: VerdictStore {
         let by: String
     }
 
+    private static let maxMemCache = 2000
     private var db: OpaquePointer?
     /// One connection, used from the engine's threads and the main thread; every call holds this.
     private let lock = NSRecursiveLock()
+    private var scoreCache: [String: Score] = [:]
+    private var overrideCache: [String: Verdict] = [:]
+    private var overrideMissing: Set<String> = []
+    private var metadataCache: [String: VideoInfo] = [:]
+    private var metadataWritesSincePrune = 0
 
     private init() {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -37,6 +43,8 @@ final class SqliteVerdictStore: VerdictStore {
             db = nil
             sqlite3_open(":memory:", &db)
         }
+        exec("PRAGMA journal_mode=WAL;")
+        exec("PRAGMA synchronous=NORMAL;")
         exec("CREATE TABLE IF NOT EXISTS scores (id TEXT NOT NULL, hash TEXT NOT NULL, p REAL NOT NULL, reason TEXT, " +
              "title TEXT, ts INTEGER NOT NULL, PRIMARY KEY (id, hash))")
         exec("CREATE TABLE IF NOT EXISTS overrides (id TEXT PRIMARY KEY, verdict TEXT NOT NULL, title TEXT, ts INTEGER NOT NULL, " +
@@ -75,19 +83,41 @@ final class SqliteVerdictStore: VerdictStore {
     // ------------------------------------------------------------------ VerdictStore
 
     func cachedScore(_ id: String, configHash: String) -> Score? {
-        query("SELECT p, reason FROM scores WHERE id = ? AND hash = ?", [id, configHash]) { s in
+        let key = "\(configHash)/\(id)"
+        lock.lock(); defer { lock.unlock() }
+        if let hit = scoreCache[key] { return hit }
+        let found = query("SELECT p, reason FROM scores WHERE id = ? AND hash = ?", [id, configHash]) { s in
             Score(id, sqlite3_column_double(s, 0), text(s, 1))
         }.first
+        if let found = found {
+            if scoreCache.count >= SqliteVerdictStore.maxMemCache { scoreCache.removeAll(keepingCapacity: true) }
+            scoreCache[key] = found
+        }
+        return found
     }
 
     func saveScore(_ score: Score, configHash: String, video: VideoInfo) {
+        lock.lock(); defer { lock.unlock() }
         rememberMetadata(video)
+        if scoreCache.count >= SqliteVerdictStore.maxMemCache { scoreCache.removeAll(keepingCapacity: true) }
+        scoreCache["\(configHash)/\(score.id)"] = score
         run("INSERT OR REPLACE INTO scores (id, hash, p, reason, title, ts) VALUES (?, ?, ?, ?, ?, ?)",
             [score.id, configHash, score.p, score.reason, video.title, now()])
     }
 
     func parentOverride(_ id: String) -> Verdict? {
-        query("SELECT verdict FROM overrides WHERE id = ?", [id]) { s in Verdict(rawValue: text(s, 0)) }.first ?? nil
+        lock.lock(); defer { lock.unlock() }
+        if let hit = overrideCache[id] { return hit }
+        if overrideMissing.contains(id) { return nil }
+        let found = query("SELECT verdict FROM overrides WHERE id = ?", [id]) { s in Verdict(rawValue: text(s, 0)) }.first ?? nil
+        if let found = found {
+            if overrideCache.count >= SqliteVerdictStore.maxMemCache { overrideCache.removeAll(keepingCapacity: true) }
+            overrideCache[id] = found
+        } else {
+            if overrideMissing.count >= SqliteVerdictStore.maxMemCache { overrideMissing.removeAll(keepingCapacity: true) }
+            overrideMissing.insert(id)
+        }
+        return found
     }
 
     func setOverride(_ id: String, _ verdict: Verdict?) { setOverride(id, verdict, title: nil) }
@@ -95,13 +125,30 @@ final class SqliteVerdictStore: VerdictStore {
     func setOverride(_ id: String, _ verdict: Verdict?, title: String?, by: String = "parent") {
         lock.lock(); defer { lock.unlock() }
         guard let verdict = verdict else {
+            overrideCache.removeValue(forKey: id)
+            overrideMissing.insert(id)
             run("DELETE FROM overrides WHERE id = ?", [id])
             return
         }
+        overrideMissing.remove(id)
+        overrideCache[id] = verdict
         let t = JSON.orNull(title ?? titleFor(id))
         run("INSERT OR REPLACE INTO overrides (id, verdict, title, ts, who) VALUES (?, ?, ?, ?, ?)",
             [id, verdict.rawValue, t, now(), by])
         if verdict == .allow { run("DELETE FROM hidden WHERE id = ?", [id]) }
+    }
+
+    func cachedVideoInfo(_ id: String) -> VideoInfo? {
+        lock.lock(); defer { lock.unlock() }
+        if let hit = metadataCache[id] { return hit }
+        let found = query("SELECT title, channel, channelId, description FROM metadata WHERE id = ?", [id]) { s in
+            VideoInfo(id, text(s, 0), text(s, 1), context: text(s, 3), channelId: text(s, 2))
+        }.first
+        if let found = found, !found.title.isBlank {
+            if metadataCache.count >= SqliteVerdictStore.maxMemCache { metadataCache.removeAll(keepingCapacity: true) }
+            metadataCache[id] = found
+        }
+        return found
     }
 
     func recordHidden(_ video: VideoInfo, _ decision: Decision) {
@@ -134,14 +181,25 @@ final class SqliteVerdictStore: VerdictStore {
 
     /// Forget AI scores and the hidden list (parent choices are kept).
     func clearDecisions() {
+        lock.lock(); defer { lock.unlock() }
+        scoreCache.removeAll(keepingCapacity: true)
         run("DELETE FROM scores", [])
         run("DELETE FROM hidden", [])
     }
 
     private func rememberMetadata(_ video: VideoInfo) {
+        lock.lock(); defer { lock.unlock() }
+        if !video.title.isBlank {
+            if metadataCache.count >= SqliteVerdictStore.maxMemCache { metadataCache.removeAll(keepingCapacity: true) }
+            metadataCache[video.id] = video
+        }
         run("INSERT OR REPLACE INTO metadata (id, title, channel, channelId, description) VALUES (?, ?, ?, ?, ?)",
             [video.id, video.title, video.channel, video.channelId, video.context])
-        run("DELETE FROM metadata WHERE id NOT IN (SELECT id FROM metadata ORDER BY rowid DESC LIMIT 1000)", [])
+        metadataWritesSincePrune += 1
+        if metadataWritesSincePrune >= 50 {
+            metadataWritesSincePrune = 0
+            run("DELETE FROM metadata WHERE id NOT IN (SELECT id FROM metadata ORDER BY rowid DESC LIMIT 1000)", [])
+        }
     }
 
     /// Read the score only for current rules; old rule scores must not explain a new decision.

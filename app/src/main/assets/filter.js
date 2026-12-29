@@ -31,15 +31,19 @@
   // youtubei API) and anything parsed from text. Ads that still slip through are skipped.
   var AD_KEYS = ['adPlacements', 'adSlots', 'playerAds', 'adBreakHeartbeatParams'];
 
+  function pruneAdsTarget(t) {
+    if (!t || typeof t !== 'object') return false;
+    var found = false;
+    for (var i = 0; i < AD_KEYS.length; i++) {
+      if (AD_KEYS[i] in t) { delete t[AD_KEYS[i]]; found = true; }
+    }
+    return found;
+  }
+
   function pruneAds(o) {
     if (!o || typeof o !== 'object') return o;
-    var found = false;
-    [o, o.playerResponse].forEach(function (t) {
-      if (!t || typeof t !== 'object') return;
-      for (var i = 0; i < AD_KEYS.length; i++) {
-        if (AD_KEYS[i] in t) { delete t[AD_KEYS[i]]; found = true; }
-      }
-    });
+    var found = pruneAdsTarget(o);
+    if (o.playerResponse && pruneAdsTarget(o.playerResponse)) found = true;
     if (found) log('removed ads from player data');
     return o;
   }
@@ -165,10 +169,15 @@
   var aiUnavailable = !!cfg.aiUnavailable;
   var verdicts = Object.create(null);   // id -> "allow" | "block"
   var retryAt = Object.create(null);    // id -> time we may ask again after "unknown"
-  var queuedTargets = Object.create(null); // id -> elements that made this request visible
-  var queued = Object.create(null);     // id -> video waiting to be sent
-  var inFlight = Object.create(null);   // id -> time sent
-  var flushTimer = null;
+  var queuedTargets = Object.create(null);    // id -> elements that made this request visible
+  var queuedPriority = Object.create(null);   // lane 0: active watch video (0ms)
+  var queuedVisible = Object.create(null);    // lane 1: on-screen cards (16ms)
+  var queuedPrefetch = Object.create(null);   // lane 2: look-ahead cards (90ms)
+  var inFlight = Object.create(null);         // id -> time sent (feed/general)
+  var priorityInFlight = Object.create(null); // id -> time sent on watch priority lane
+  var priorityTimer = null;
+  var visibleTimer = null;
+  var prefetchTimer = null;
   var scanScheduled = false;
   var viewportScanTimer = null;
   // Check ahead of the scroll: this many screens below and one above. Videos are asked about
@@ -316,66 +325,179 @@
 
   // visibility:hidden preserves layout, so measure after marking unknown content hidden.
   // display:none/zero-sized content cannot be seen and does not need a speculative check.
-  function nearScreen(el) {
-    if (!el || !el.isConnected || !el.getBoundingClientRect) return false;
-    var rect = el.getBoundingClientRect();
-    var width = window.innerWidth || document.documentElement.clientWidth;
-    var height = window.innerHeight || document.documentElement.clientHeight;
-    return rect.width > 0 && rect.height > 0 &&
-      rect.bottom >= -PREFETCH_SCREENS_ABOVE * height && rect.top <= height * (1 + PREFETCH_SCREENS_BELOW) &&
-      rect.right >= -PREFETCH_MARGIN_PX && rect.left <= width + PREFETCH_MARGIN_PX;
+  function viewportSize() {
+    return {
+      w: window.innerWidth || document.documentElement.clientWidth,
+      h: window.innerHeight || document.documentElement.clientHeight
+    };
   }
 
-  function onScreen(el) {
-    if (!el || !el.getBoundingClientRect) return false;
-    var r = el.getBoundingClientRect();
-    return r.bottom > 0 && r.top < (window.innerHeight || document.documentElement.clientHeight);
+  function isNearRect(rect, vp) {
+    return !!rect && rect.width > 0 && rect.height > 0 &&
+      rect.bottom >= -PREFETCH_SCREENS_ABOVE * vp.h && rect.top <= vp.h * (1 + PREFETCH_SCREENS_BELOW) &&
+      rect.right >= -PREFETCH_MARGIN_PX && rect.left <= vp.w + PREFETCH_MARGIN_PX;
   }
 
-  function need(video, priority, target) {
-    if (!priority && !nearScreen(target)) return;
+  function isOnScreenRect(rect, vp) {
+    return !!rect && rect.width > 0 && rect.height > 0 &&
+      rect.bottom > 0 && rect.top < vp.h &&
+      rect.right > 0 && rect.left < vp.w;
+  }
+
+  function measureRect(el) {
+    if (!el || !el.isConnected || !el.getBoundingClientRect) return null;
+    return el.getBoundingClientRect();
+  }
+
+  function nearScreen(el, vp) {
+    var r = measureRect(el);
+    return isNearRect(r, vp || viewportSize());
+  }
+
+  function needsCheck(id, priority, now) {
+    if (verdicts[id] && !aiUnavailable) return false;
+    if (retryAt[id] && now < retryAt[id]) return false;
+    if (priority) {
+      if (priorityInFlight[id] && now - priorityInFlight[id] < INFLIGHT_TIMEOUT_MS) return false;
+      return true;
+    }
+    if (inFlight[id] && now - inFlight[id] < INFLIGHT_TIMEOUT_MS) return false;
+    return true;
+  }
+
+  function recordTarget(id, target) {
+    if (!target) return;
+    var targets = queuedTargets[id] || (queuedTargets[id] = []);
+    if (targets.indexOf(target) < 0) targets.push(target);
+  }
+
+  function putQueued(map, video) {
+    var prev = map[video.id];
+    if (!prev || (!prev.title && video.title)) map[video.id] = video;
+  }
+
+  function need(video, priority, target, preRect, vp) {
     var id = video.id;
-    if (verdicts[id] && !aiUnavailable) return;
     var now = Date.now();
-    if (inFlight[id] && now - inFlight[id] < INFLIGHT_TIMEOUT_MS) return;
-    if (retryAt[id] && now < retryAt[id]) return;
-    if (target) {
-      var targets = queuedTargets[id] || (queuedTargets[id] = []);
-      if (targets.indexOf(target) < 0) targets.push(target);
+    if (!needsCheck(id, priority, now)) return;
+    if (priority) {
+      delete queuedVisible[id];
+      delete queuedPrefetch[id];
+      putQueued(queuedPriority, video);
+      schedulePriorityFlush();
+      return;
     }
-    var prev = queued[id];
-    if (!prev || (!prev.title && video.title)) queued[id] = video;
-    // Cards on screen go out almost at once; the ones ahead can wait a moment to travel together.
-    scheduleFlush(priority ? 0 : (onScreen(target) ? 25 : 90));
+    var view = vp || viewportSize();
+    var rect = preRect || measureRect(target);
+    if (!isNearRect(rect, view)) return;
+    recordTarget(id, target);
+    if (isOnScreenRect(rect, view)) {
+      if (queuedPrefetch[id]) {
+        if (!video.title && queuedPrefetch[id].title) video = queuedPrefetch[id];
+        delete queuedPrefetch[id];
+      }
+      putQueued(queuedVisible, video);
+      scheduleVisibleFlush();
+    } else if (queuedVisible[id]) {
+      putQueued(queuedVisible, video);
+    } else {
+      putQueued(queuedPrefetch, video);
+      schedulePrefetchFlush();
+    }
   }
 
-  function scheduleFlush(delay) {
-    if (flushTimer !== null) {
-      if (delay > 0) return;
-      clearTimeout(flushTimer);
-    }
-    flushTimer = setTimeout(flush, delay);
+  function schedulePriorityFlush() {
+    if (priorityTimer !== null) return;
+    priorityTimer = setTimeout(flushPriority, 0);
   }
 
-  function flush() {
-    flushTimer = null;
-    // A fast scroll or recycled card can remove demand during the batching delay.
-    var watchId = currentWatchId();
-    var batch = Object.keys(queued).filter(function (id) {
-      return id === watchId || (queuedTargets[id] || []).some(function (target) {
-        return target.getAttribute('data-st-id') === id && nearScreen(target);
-      });
-    }).map(function (id) { return queued[id]; });
-    queued = Object.create(null);
-    queuedTargets = Object.create(null);
+  function scheduleVisibleFlush() {
+    if (visibleTimer !== null) return;
+    visibleTimer = setTimeout(flushVisible, 16);
+  }
+
+  function schedulePrefetchFlush() {
+    if (prefetchTimer !== null) return;
+    prefetchTimer = setTimeout(flushPrefetch, 90);
+  }
+
+  function sendBatch(batch, priority) {
     if (!batch.length) return;
     var now = Date.now();
-    batch.forEach(function (v) { inFlight[v.id] = now; });
+    for (var i = 0; i < batch.length; i++) {
+      var id = batch[i].id;
+      inFlight[id] = now;
+      if (priority) priorityInFlight[id] = now;
+    }
     if (bridge) {
-      try { bridge.submit(JSON.stringify(batch)); } catch (e) { log('submit failed ' + e); }
+      try {
+        var payload = JSON.stringify(batch);
+        if (priority && bridge.submitPriority) bridge.submitPriority(payload);
+        else bridge.submit(payload);
+      } catch (e) { log('submit failed ' + e); }
     } else if (window.__safetubeTestBridge) {
       window.__safetubeTestBridge(batch);
     }
+  }
+
+  function flushPriority() {
+    priorityTimer = null;
+    var keys = Object.keys(queuedPriority);
+    if (!keys.length) return;
+    var batch = [];
+    for (var i = 0; i < keys.length; i++) {
+      var id = keys[i];
+      batch.push(queuedPriority[id]);
+      delete queuedTargets[id];
+    }
+    queuedPriority = Object.create(null);
+    sendBatch(batch, true);
+  }
+
+  function collectActiveBatch(map, sortByDistance) {
+    var keys = Object.keys(map);
+    if (!keys.length) return [];
+    var vp = viewportSize();
+    var watchId = currentWatchId();
+    var items = [];
+    for (var i = 0; i < keys.length; i++) {
+      var id = keys[i];
+      var targets = queuedTargets[id] || [];
+      var bestDist = Infinity;
+      var active = id === watchId;
+      for (var t = 0; t < targets.length; t++) {
+        var el = targets[t];
+        if (el.getAttribute('data-st-id') !== id) continue;
+        var rect = measureRect(el);
+        if (isNearRect(rect, vp)) {
+          active = true;
+          var dist = rect.top < 0 ? -rect.bottom : rect.top;
+          if (dist < bestDist) bestDist = dist;
+        }
+      }
+      if (!queuedVisible[id] || map === queuedVisible) delete queuedTargets[id];
+      if (active) items.push({ video: map[id], dist: bestDist });
+    }
+    if (sortByDistance && items.length > 1) {
+      items.sort(function (a, b) { return a.dist - b.dist; });
+    }
+    var batch = [];
+    for (var j = 0; j < items.length; j++) batch.push(items[j].video);
+    return batch;
+  }
+
+  function flushVisible() {
+    visibleTimer = null;
+    var map = queuedVisible;
+    queuedVisible = Object.create(null);
+    sendBatch(collectActiveBatch(map, true), false);
+  }
+
+  function flushPrefetch() {
+    prefetchTimer = null;
+    var map = queuedPrefetch;
+    queuedPrefetch = Object.create(null);
+    sendBatch(collectActiveBatch(map, true), false);
   }
 
   // ---------------------------------------------------------------- scanning
@@ -385,7 +507,43 @@
   var NEW_LINK_SEL = VIDEO_LINK_SEL.split(',').map(function (s) { return s.trim() + ':not([data-st])'; }).join(',');
 
   /**
-   * full: look at every video on the page (after answers arrive, and once a second).
+   * Two-phase scan: mark DOM attributes first (writes), then measure rects (reads) and extract
+   * metadata only for pending near-screen elements. Avoids forced synchronous layout thrashing.
+   */
+  function flushPendingCandidates(candidates) {
+    if (!candidates.length) return;
+    var now = Date.now();
+    var vp = viewportSize();
+    var seenId = Object.create(null);
+    for (var i = 0; i < candidates.length; i++) {
+      var c = candidates[i];
+      if (seenId[c.id]) continue;
+      if (!needsCheck(c.id, false, now)) { seenId[c.id] = true; continue; }
+      var existing = queuedVisible[c.id] || queuedPrefetch[c.id];
+      if (existing && existing.title && !c.isCard) { seenId[c.id] = true; continue; }
+      var rect = measureRect(c.el);
+      var target = c.el;
+      if (!isNearRect(rect, vp)) {
+        if (c.link && c.link !== c.el) {
+          var linkRect = measureRect(c.link);
+          if (!isNearRect(linkRect, vp)) continue;
+          // display:contents wrappers have no own box. Mark the measurable link now,
+          // so flush can verify its video id even before the link pass runs.
+          mark(c.link, c.id);
+          target = c.link;
+          rect = linkRect;
+        } else {
+          continue;
+        }
+      }
+      seenId[c.id] = true;
+      var cardEl = c.isCard ? c.el : (c.el.closest(CARD_SEL) || c.el);
+      need(describe(cardEl, c.link || c.el, c.id), false, target, rect, vp);
+    }
+  }
+
+  /**
+   * full: look at every video on the page (navigation, reset, explicit scan()).
    * Otherwise only at elements that are new or that YouTube reused for another video, which
    * keeps scrolling smooth on slow tablets. Either way, anything unchecked stays hidden by CSS.
    */
@@ -398,20 +556,42 @@
 
     var roots = full || !dirty ? [document] : dirty;
     dirty = [];
+    var pending = [];
     for (var r = 0; r < roots.length; r++) {
       var root = roots[r];
       if (root !== document && !root.isConnected) continue;
-      if (root !== document && root.matches(CARD_SEL)) scanCard(root);
+      if (root !== document && root.matches(CARD_SEL)) scanCard(root, pending);
       var cards = root.querySelectorAll(full ? CARD_SEL : NEW_CARD_SEL);
-      for (var i = 0; i < cards.length; i++) scanCard(cards[i]);
-      if (root !== document && root.matches(VIDEO_LINK_SEL)) scanLink(root);
+      for (var i = 0; i < cards.length; i++) scanCard(cards[i], pending);
+      if (root !== document && root.matches(VIDEO_LINK_SEL)) scanLink(root, pending);
       var links = root.querySelectorAll(full ? VIDEO_LINK_SEL : NEW_LINK_SEL);
-      for (var j = 0; j < links.length; j++) scanLink(links[j]);
+      for (var j = 0; j < links.length; j++) scanLink(links[j], pending);
     }
+    flushPendingCandidates(pending);
     checkWatchPage();
   }
 
-  function scanCard(card) {
+  /** Lightweight demand scan for scroll, resize, and periodic check: skips already-decided cards. */
+  function scanViewport() {
+    if (!document.documentElement) return;
+    installStyle();
+    if (aiUnavailable) { lockPage(); }
+    var pending = [];
+    var newCards = document.querySelectorAll(NEW_CARD_SEL);
+    for (var i = 0; i < newCards.length; i++) scanCard(newCards[i], pending);
+    var newLinks = document.querySelectorAll(NEW_LINK_SEL);
+    for (var j = 0; j < newLinks.length; j++) scanLink(newLinks[j], pending);
+    var waiting = document.querySelectorAll('[data-st="pending"]');
+    for (var k = 0; k < waiting.length; k++) {
+      var el = waiting[k];
+      if (el.matches(CARD_SEL)) scanCard(el, pending);
+      else if (el.matches(VIDEO_LINK_SEL)) scanLink(el, pending);
+    }
+    flushPendingCandidates(pending);
+    checkWatchPage();
+  }
+
+  function scanCard(card, pending) {
     var link = cardVideoLink(card);
     var id = link ? idFromUrl(link.getAttribute('href')) : null;
     if (!id) {
@@ -424,18 +604,16 @@
       return;
     }
     if (mark(card, id) === 'pending') {
-      var target = nearScreen(card) ? card : link;
-      // display:contents wrappers have no own box. Mark the measurable link now,
-      // so flush can verify its video id even before the link pass runs.
-      if (target === link) mark(link, id);
-      need(describe(card, link, id), false, target);
+      pending.push({ el: card, link: link, id: id, isCard: true });
     }
   }
 
-  function scanLink(a) {
+  function scanLink(a, pending) {
     var lid = idFromUrl(a.getAttribute('href'));
     if (!lid) { if (a.getAttribute('data-st') !== 'allow') a.setAttribute('data-st', 'allow'); return; }
-    if (mark(a, lid) === 'pending') need(describe(a.closest(CARD_SEL) || a, a, lid), false, a);
+    if (mark(a, lid) === 'pending') {
+      pending.push({ el: a, link: a, id: lid, isCard: false });
+    }
   }
 
   // Elements added or changed since the last scan; null means "look everywhere".
@@ -448,12 +626,12 @@
   }
 
   // Scroll events also bubble from YouTube's nested lists. Coalesce bursts into at
-  // most one full demand scan every 100ms, including on continuous scrolling.
+  // most one viewport demand scan every 100ms, including on continuous scrolling.
   function scheduleViewportScan() {
     if (viewportScanTimer !== null) return;
     viewportScanTimer = setTimeout(function () {
       viewportScanTimer = null;
-      scan();
+      scanViewport();
     }, 100);
   }
 
@@ -940,21 +1118,32 @@
 
   function apply(result) {
     if (typeof result === 'string') result = JSON.parse(result);
+    var keys = Object.keys(result);
+    if (!keys.length) return;
     var now = Date.now();
-    Object.keys(result).forEach(function (id) {
+    var anyDecided = false;
+    for (var k = 0; k < keys.length; k++) {
+      var id = keys[k];
       var v = result[id];
       delete inFlight[id];
+      delete priorityInFlight[id];
       if (v === 'allow' || v === 'block') {
         verdicts[id] = v;
+        anyDecided = true;
         if (aiUnavailable) retryAt[id] = now + RETRY_MS;
         else delete retryAt[id];
       } else {
         retryAt[id] = now + RETRY_MS;
       }
-    });
-    // Only elements still waiting can change; re-marking those is far cheaper than a full scan.
-    var waiting = document.querySelectorAll('[data-st="pending"]');
-    for (var i = 0; i < waiting.length; i++) mark(waiting[i], waiting[i].getAttribute('data-st-id'));
+    }
+    if (anyDecided) {
+      // Only elements still waiting whose id just resolved can change.
+      var waiting = document.querySelectorAll('[data-st="pending"]');
+      for (var i = 0; i < waiting.length; i++) {
+        var wid = waiting[i].getAttribute('data-st-id');
+        if (wid && result[wid]) mark(waiting[i], wid);
+      }
+    }
     checkWatchPage();
   }
 
@@ -963,8 +1152,14 @@
     verdicts = Object.create(null);
     retryAt = Object.create(null);
     inFlight = Object.create(null);
-    queued = Object.create(null);
+    priorityInFlight = Object.create(null);
+    queuedPriority = Object.create(null);
+    queuedVisible = Object.create(null);
+    queuedPrefetch = Object.create(null);
     queuedTargets = Object.create(null);
+    if (priorityTimer !== null) { clearTimeout(priorityTimer); priorityTimer = null; }
+    if (visibleTimer !== null) { clearTimeout(visibleTimer); visibleTimer = null; }
+    if (prefetchTimer !== null) { clearTimeout(prefetchTimer); prefetchTimer = null; }
     if (newCfg) {
       cfg = Object.assign(cfg, typeof newCfg === 'string' ? JSON.parse(newCfg) : newCfg);
       if (cfg.aiUnavailable) aiUnavailable = true;
@@ -1001,17 +1196,15 @@
         setTimeout(function () { history.back(); }, 0);
         return r;
       }
-      // Hide the player synchronously so nothing plays during the gap before the next scan.
-      var id = currentWatchId();
-      if (id && verdicts[id] !== 'allow' && document.documentElement) {
-        document.documentElement.setAttribute('data-st-watch', 'pending');
-      }
+      // Check the watch page synchronously: reveals cached videos at 0ms and immediately
+      // pauses, hides, and submits unchecked videos on the priority lane without waiting for rAF.
+      checkWatchPage();
       scheduleScan();
       return r;
     };
   });
   // Belt and braces: YouTube sometimes swaps content without mutations we can see.
-  setInterval(function () { if (!document.hidden) scan(); }, 1500);
+  setInterval(function () { if (!document.hidden) scanViewport(); }, 1500);
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { scan(); });
   scan();
 })();

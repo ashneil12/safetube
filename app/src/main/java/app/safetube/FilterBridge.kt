@@ -31,11 +31,14 @@ class FilterBridge(
     private val onOpenParent: () -> Unit,
     /** Called (off the main thread) when the child has been watching a video for a little while. */
     private val onWatched: (SqliteVerdictStore.Watched) -> Unit,
+    /** Dedicated engine for active watch-page checks so they never queue behind feed batches. */
+    private val priorityEngine: DecisionEngine = engine,
 ) {
     data class BlockRequest(val channel: Boolean, val video: VideoInfo)
 
     private val main = Handler(Looper.getMainLooper())
     private val pool: ExecutorService = Executors.newFixedThreadPool(2)
+    private val priorityPool: ExecutorService = Executors.newFixedThreadPool(2)
 
     /** Host of the page currently loaded, kept up to date by the activity. */
     @Volatile var currentHost: String = ""
@@ -98,7 +101,13 @@ class FilterBridge(
     }
 
     @JavascriptInterface
-    fun submit(json: String) {
+    fun submit(json: String) = submitInternal(json, pool, engine)
+
+    /** Fast lane for the active watch-page video: never queues behind feed or look-ahead batches. */
+    @JavascriptInterface
+    fun submitPriority(json: String) = submitInternal(json, priorityPool, priorityEngine)
+
+    private fun submitInternal(json: String, executor: ExecutorService, activeEngine: DecisionEngine) {
         // Only YouTube pages may ask; the WebView never loads anything else, but be sure.
         if (!isYouTubeHost(currentHost)) return
         val videos = parse(json)
@@ -109,11 +118,11 @@ class FilterBridge(
         val settings = prefs.filterSettings()
         val startFailure = synchronized(stateLock) { failureRevision }
         val retry = synchronized(stateLock) { aiUnavailable }
-        pool.execute {
+        executor.execute {
             var hadFailure = false
             var hadFreshAi = false
             val send: (List<Decision>) -> Unit = { decisions ->
-                synchronized(stateLock) {
+                val locked = synchronized(stateLock) {
                     if (version == prefs.version && generation == pageGeneration) {
                         hadFreshAi = hadFreshAi || decisions.any { it.freshAi }
                         // Only a checker that is down pauses YouTube; one unreadable video just stays hidden.
@@ -126,6 +135,7 @@ class FilterBridge(
                             }
                         }
                     }
+                    aiUnavailable
                 }
                 if (version == prefs.version && generation == pageGeneration) {
                     decisions.firstOrNull { it.checkerFailed }?.let { onAiError(it.reason) }
@@ -134,20 +144,22 @@ class FilterBridge(
                     decisions.forEach { result.put(it.id, it.verdict.wire) }
                     main.post {
                         if (version == prefs.version && generation == pageGeneration) {
-                            reapplyAiLock()
-                            webView.evaluateJavascript("window.__safetube && window.__safetube.apply($result)", null)
+                            webView.evaluateJavascript(
+                                "window.__safetube && (window.__safetube.setAiUnavailable($locked), window.__safetube.apply($result))",
+                                null,
+                            )
                         }
                     }
                 }
             }
             try {
                 // During an outage, retry fresh checks; cached/local allowances cannot restore access.
-                engine.decide(videos, settings, bypassCache = retry, emit = send)
+                activeEngine.decide(videos, settings, bypassCache = retry, emit = send)
             } catch (e: Exception) {
                 send(videos.map { Decision(it.id, Verdict.UNKNOWN, DecisionSource.ERROR, reason = e.toString(), checkerFailed = true) })
             }
             if (retry && !hadFailure && !hadFreshAi && version == prefs.version && generation == pageGeneration) {
-                hadFreshAi = engine.probeAiAvailability(videos, settings)
+                hadFreshAi = activeEngine.probeAiAvailability(videos, settings)
                 if (!hadFreshAi) {
                     synchronized(stateLock) {
                         if (version == prefs.version && generation == pageGeneration) {
@@ -159,13 +171,19 @@ class FilterBridge(
                     }
                 }
             }
-            synchronized(stateLock) {
+            val lockChanged = synchronized(stateLock) {
                 if (version == prefs.version && generation == pageGeneration && !hadFailure && hadFreshAi && failureRevision == startFailure) {
+                    val was = aiUnavailable
                     aiUnavailable = false
                     prefs.aiUnavailable = false
+                    was
+                } else {
+                    hadFailure
                 }
             }
-            main.post { if (version == prefs.version && generation == pageGeneration) reapplyAiLock() }
+            if (retry || lockChanged) {
+                main.post { if (version == prefs.version && generation == pageGeneration) reapplyAiLock() }
+            }
         }
     }
 
@@ -189,7 +207,10 @@ class FilterBridge(
         webView.evaluateJavascript("window.__safetube && window.__safetube.apply({\"$id\":\"block\"})", null)
     }
 
-    fun shutdown() = pool.shutdownNow()
+    fun shutdown() {
+        pool.shutdownNow()
+        priorityPool.shutdownNow()
+    }
 
     private fun parse(json: String): List<VideoInfo> = try {
         val arr = JSONArray(json)

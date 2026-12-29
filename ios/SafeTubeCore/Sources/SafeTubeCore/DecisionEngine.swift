@@ -80,60 +80,116 @@ public final class DecisionEngine {
         let aiOn = settings.requiresAi
         let hash = settings.aiConfigHash()
         var needAi: [VideoInfo] = []
+        var needMetadata: [VideoInfo] = []
         var byId: [String: VideoInfo] = [:]
+        let hasLocalBlocklists = !settings.blockedChannels.isEmpty || !settings.blockedKeywords.isEmpty
+        let canCheckThumbnail = (settings.provider.isAiEnabled && settings.provider.usesThumbnails) ||
+            (settings.fallbackProvider.isAiEnabled && settings.fallbackProvider.usesThumbnails)
+        let hiddenLog = self.store
+        let byIdLock = NSLock()
 
-        let looked = lookUpTitles(videos.filter { $0.title.isBlank && store.parentOverride($0.id) == nil })
+        func send(_ list: [VideoInfo], _ found: [String: Decision]) {
+            let out: [Decision] = list.compactMap { v in
+                guard let d = found[v.id] else { return nil }
+                if d.verdict == .block && d.source != .parent {
+                    byIdLock.lock()
+                    let full = byId[v.id] ?? v
+                    byIdLock.unlock()
+                    hiddenLog.recordHidden(full, d)
+                }
+                return d
+            }
+            if !out.isEmpty { emit(out) }
+        }
 
+        func evaluateResolved(_ v: VideoInfo, into target: inout [String: Decision]) {
+            byIdLock.lock(); byId[v.id] = v; byIdLock.unlock()
+            if let channel = channels.match(v) {
+                target[v.id] = Decision(v.id, .block, .channel, reason: "Blocked channel: \(channel)")
+                return
+            }
+            if let kw = keywords.firstMatch(v.allText) {
+                target[v.id] = Decision(v.id, .block, .keyword, reason: "Keyword: \(kw)")
+                return
+            }
+            if !aiOn {
+                target[v.id] = Decision(v.id, .allow, .noRules)
+                return
+            }
+            if !forceFresh, let cached = store.cachedScore(v.id, configHash: hash) {
+                target[v.id] = fromScore(cached, settings.strictness)
+                return
+            }
+            if v.title.isBlank && !canCheckThumbnail {
+                target[v.id] = Decision(v.id, .unknown, .error, reason: "No title to check")
+                return
+            }
+            needAi.append(v)
+        }
+
+        // Pass 1: Resolve everything known locally (parent overrides, locally stored metadata,
+        // channel/keyword rules, cached AI scores) BEFORE making any oEmbed network call.
         for raw in videos {
             if let parent = store.parentOverride(raw.id) {
                 decisions[raw.id] = Decision(raw.id, parent, .parent, reason: "Set by parent")
                 continue
             }
-            let v = looked[raw.id].map { DecisionEngine.merge($0, into: raw) } ?? raw
-            byId[v.id] = v
-
-            if let channel = channels.match(v) {
-                decisions[v.id] = Decision(v.id, .block, .channel, reason: "Blocked channel: \(channel)")
+            let v: VideoInfo
+            if raw.title.isBlank, let remembered = store.cachedVideoInfo(raw.id) {
+                v = DecisionEngine.merge(remembered, into: raw)
+            } else {
+                v = raw
+            }
+            if v.title.isBlank {
+                if !hasLocalBlocklists {
+                    if !aiOn {
+                        byIdLock.lock(); byId[v.id] = v; byIdLock.unlock()
+                        decisions[v.id] = Decision(v.id, .allow, .noRules)
+                        continue
+                    }
+                    if !forceFresh, let cached = store.cachedScore(v.id, configHash: hash) {
+                        byIdLock.lock(); byId[v.id] = v; byIdLock.unlock()
+                        decisions[v.id] = fromScore(cached, settings.strictness)
+                        continue
+                    }
+                }
+                needMetadata.append(raw)
                 continue
             }
-            if let kw = keywords.firstMatch(v.allText) {
-                decisions[v.id] = Decision(v.id, .block, .keyword, reason: "Keyword: \(kw)")
-                continue
-            }
-            if !aiOn {
-                decisions[v.id] = Decision(v.id, .allow, .noRules)
-                continue
-            }
-            if !forceFresh, let cached = store.cachedScore(v.id, configHash: hash) {
-                decisions[v.id] = fromScore(cached, settings.strictness)
-                continue
-            }
-            let canCheckThumbnail = (settings.provider.isAiEnabled && settings.provider.usesThumbnails) ||
-                (settings.fallbackProvider.isAiEnabled && settings.fallbackProvider.usesThumbnails)
-            if v.title.isBlank && !canCheckThumbnail {
-                decisions[v.id] = Decision(v.id, .unknown, .error, reason: "No title to check")
-                continue
-            }
-            needAi.append(v)
+            evaluateResolved(v, into: &decisions)
         }
 
-        // Keep input order; record hidden ones for the parent's review list.
-        let hiddenLog = self.store
-        let known = byId
-        func send(_ list: [VideoInfo], _ found: [String: Decision]) {
-            let out: [Decision] = list.compactMap { v in
-                guard let d = found[v.id] else { return nil }
-                if d.verdict == .block && d.source != .parent { hiddenLog.recordHidden(known[v.id] ?? v, d) }
-                return d
-            }
-            if !out.isEmpty { emit(out) }
-        }
         send(videos, decisions)
+
+        // Pass 2: Fetch oEmbed titles only for genuinely unknown blank-title videos.
+        if !needMetadata.isEmpty {
+            let looked = lookUpTitles(needMetadata)
+            var lookedDecisions: [String: Decision] = [:]
+            for raw in needMetadata {
+                let v = looked[raw.id].map { DecisionEngine.merge($0, into: raw) } ?? raw
+                evaluateResolved(v, into: &lookedDecisions)
+            }
+            send(needMetadata, lookedDecisions)
+        }
+
         if needAi.isEmpty { return }
 
         let classifier = classifierFactory(settings.provider)
-        let batches = stride(from: 0, to: needAi.count, by: batchSize).map {
-            Array(needAi[$0..<min($0 + batchSize, needAi.count)])
+        let batches: [[VideoInfo]]
+        if let decisionModel = classifier as? DecisionModelClassifier, settings.provider.needsBoundedDecisionState {
+            let rules = settings.allowedContent.isBlank ? settings.effectiveRules() : settings.hideRules()
+            let onlyShow = settings.allowedContent.trimmed
+            if let bounded = try? decisionModel.requestBatches(needAi, rules: rules, onlyShow: onlyShow) {
+                batches = bounded
+            } else {
+                batches = stride(from: 0, to: needAi.count, by: batchSize).map {
+                    Array(needAi[$0..<min($0 + batchSize, needAi.count)])
+                }
+            }
+        } else {
+            batches = stride(from: 0, to: needAi.count, by: batchSize).map {
+                Array(needAi[$0..<min($0 + batchSize, needAi.count)])
+            }
         }
         let run: ([VideoInfo]) -> Void = { batch in
             send(batch, self.classifyBatch(classifier, batch, settings, hash))

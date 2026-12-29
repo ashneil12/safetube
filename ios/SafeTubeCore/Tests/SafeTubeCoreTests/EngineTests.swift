@@ -695,3 +695,103 @@ final class OnlyShowDecisionTests: XCTestCase {
         XCTAssertEqual(down.first?.checkerFailed, true)
     }
 }
+
+
+final class PerformanceAndParityTests: XCTestCase {
+    private let bus = VideoInfo("WHEELSBUS01", "Wheels on the Bus", "Super Simple Songs")
+
+    func testCachedWatchVideoWithRememberedMetadataSkipsOEmbedAndEnforcesBlocklists() {
+        let store = InMemoryVerdictStore()
+        var aiCalls = 0
+        var oembedCalls = 0
+        let clef = ProviderConfig(.openRouterDecisions, apiKey: "test-key")
+        let settings = FilterSettings(rules: "Hide scary videos", provider: clef)
+        let fetcher = ClosureFetcher { id in
+            oembedCalls += 1
+            return VideoInfo(id, "Fetched title", "Fetched channel")
+        }
+        let engine = DecisionEngine(store, classifierFactory: { _ in
+            ClosureClassifier { videos, _ in
+                aiCalls += 1
+                return videos.map { Score($0.id, 0.05, "ok") }
+            }
+        }, metadata: fetcher)
+
+        XCTAssertEqual(engine.decide([bus], settings).first?.verdict, .allow)
+        XCTAssertEqual(aiCalls, 1)
+        XCTAssertEqual(oembedCalls, 0)
+
+        // Blank-title watch-page check reuses cached score + remembered metadata with 0 oEmbed calls.
+        let watch = engine.decide([VideoInfo(bus.id)], settings).first
+        XCTAssertEqual(watch?.verdict, .allow)
+        XCTAssertEqual(aiCalls, 1)
+        XCTAssertEqual(oembedCalls, 0)
+
+        // Newly added channel blocklist still catches it offline via remembered metadata.
+        var blocked = settings
+        blocked.blockedChannels = [bus.channel]
+        let blockedDecision = engine.decide([VideoInfo(bus.id)], blocked).first
+        XCTAssertEqual(blockedDecision?.verdict, .block)
+        XCTAssertEqual(blockedDecision?.source, .channel)
+        XCTAssertEqual(oembedCalls, 0)
+    }
+
+    func testBlankTitleCachedVideoWithoutMetadataStillFetchesOEmbedWhenBlocklistsActive() {
+        let store = InMemoryVerdictStore()
+        let clef = ProviderConfig(.openRouterDecisions, apiKey: "test-key")
+        let settings = FilterSettings(rules: "Hide scary videos", blockedKeywords: ["spooky"], provider: clef)
+        store.scores["\(settings.aiConfigHash())/\(bus.id)"] = Score(bus.id, 0.01, "ok")
+        var oembedCalls = 0
+        let fetcher = ClosureFetcher { id in
+            oembedCalls += 1
+            return VideoInfo(id, "Spooky Halloween Remix", "Some Channel")
+        }
+        let engine = DecisionEngine(store, classifierFactory: { _ in ClosureClassifier { _, _ in [] } }, metadata: fetcher)
+        let d = engine.decide([VideoInfo(bus.id)], settings).first
+        XCTAssertEqual(oembedCalls, 1)
+        XCTAssertEqual(d?.verdict, .block)
+        XCTAssertEqual(d?.source, .keyword)
+    }
+
+    func testBoundedClefGroupsRunInParallelWhenAiPoolIsProvided() {
+        let pool = OperationQueue()
+        pool.maxConcurrentOperationCount = 4
+        let clef = ProviderConfig(.clef, apiKey: "key", accountId: "acct")
+        let settings = FilterSettings(rules: "Hide scary videos", provider: clef)
+        let videos = (1...9).map { i in
+            VideoInfo(
+                "CLEFVID000\(i)",
+                "Kids Song Number \(i) " + String(repeating: "a", count: 120),
+                "Happy Channel \(i)",
+                context: "Friendly educational song " + String(repeating: "b", count: 120)
+            )
+        }
+        let lock = NSLock()
+        var inFlight = 0
+        var maxConcurrent = 0
+        let classifier = DecisionModelClassifier(clef, endpointOverride: "https://example.invalid") { _, _, body in
+            lock.lock(); inFlight += 1; if inFlight > maxConcurrent { maxConcurrent = inFlight }; lock.unlock()
+            Thread.sleep(forTimeInterval: 0.08)
+            lock.lock(); inFlight -= 1; lock.unlock()
+            let qs = (JSON.object(body)?["questions"] as? [String: Any]) ?? [:]
+            var answers: [String: Any] = [:]
+            for k in qs.keys { answers[k] = ["noul": 0.05] }
+            return Http.Response(code: 200, body: JSON.string(["answers": answers]))
+        }
+        let engine = DecisionEngine(InMemoryVerdictStore(), classifierFactory: { _ in classifier }, metadata: nil, batchSize: 8, aiPool: pool)
+        let out = engine.decide(videos, settings)
+        XCTAssertEqual(out.count, 9)
+        XCTAssertTrue(out.allSatisfy { $0.verdict == .allow })
+        XCTAssertGreaterThanOrEqual(maxConcurrent, 2)
+    }
+}
+
+private struct ClosureFetcher: MetadataFetcher {
+    let fn: (String) -> VideoInfo?
+    func fetch(_ id: String) -> VideoInfo? { fn(id) }
+}
+
+private struct ClosureClassifier: VideoClassifier {
+    let fn: ([VideoInfo], String) throws -> [Score]
+    func classify(_ videos: [VideoInfo], rules: String) throws -> [Score] { try fn(videos, rules) }
+}

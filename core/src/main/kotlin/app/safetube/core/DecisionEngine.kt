@@ -61,49 +61,11 @@ class DecisionEngine(
             (settings.provider.type != ProviderType.NONE && !settings.provider.isAiEnabled)
         val hash = settings.aiConfigHash()
         val needAi = ArrayList<VideoInfo>()
+        val needMetadata = ArrayList<VideoInfo>()
         val byId = HashMap<String, VideoInfo>()
-
-        val looked = lookUpTitles(videos.filter { it.title.isBlank() && store.override(it.id) == null })
-
-        for (raw in videos) {
-            val parent = store.override(raw.id)
-            if (parent != null) {
-                decisions[raw.id] = Decision(raw.id, parent, DecisionSource.PARENT, reason = "Set by parent")
-                continue
-            }
-            val v = looked[raw.id]?.mergeInto(raw) ?: raw
-            byId[v.id] = v
-
-            val channel = channels.match(v)
-            if (channel != null) {
-                decisions[v.id] = Decision(v.id, Verdict.BLOCK, DecisionSource.CHANNEL, reason = "Blocked channel: $channel")
-                continue
-            }
-            val kw = keywords.firstMatch(v.allText)
-            if (kw != null) {
-                decisions[v.id] = Decision(v.id, Verdict.BLOCK, DecisionSource.KEYWORD, reason = "Keyword: $kw")
-                continue
-            }
-            if (!aiOn) {
-                decisions[v.id] = Decision(v.id, Verdict.ALLOW, DecisionSource.NO_RULES)
-                continue
-            }
-            if (!settings.provider.isAiEnabled && !settings.fallbackProvider.isAiEnabled) {
-                decisions[v.id] = Decision(v.id, Verdict.UNKNOWN, DecisionSource.ERROR, reason = "AI rules require a configured checker", checkerFailed = true)
-                continue
-            }
-            val cached = if (bypassCache) null else store.cachedScore(v.id, hash)
-            if (cached != null) {
-                decisions[v.id] = fromScore(cached, settings.strictness)
-                continue
-            }
-            if (v.title.isBlank() && !(settings.provider.isAiEnabled && settings.provider.usesThumbnails) &&
-                !(settings.fallbackProvider.isAiEnabled && settings.fallbackProvider.usesThumbnails)) {
-                decisions[v.id] = Decision(v.id, Verdict.UNKNOWN, DecisionSource.ERROR, reason = "No title to check")
-                continue
-            }
-            needAi += v
-        }
+        val hasLocalBlocklists = settings.blockedChannels.isNotEmpty() || settings.blockedKeywords.isNotEmpty()
+        val canCheckThumbnail = (settings.provider.isAiEnabled && settings.provider.usesThumbnails) ||
+            (settings.fallbackProvider.isAiEnabled && settings.fallbackProvider.usesThumbnails)
 
         // Keep input order; record hidden ones for the parent's review list.
         fun send(list: List<VideoInfo>, found: Map<String, Decision>) {
@@ -116,11 +78,99 @@ class DecisionEngine(
             }
             if (out.isNotEmpty()) emit(out)
         }
+
+        fun evaluateResolved(v: VideoInfo, target: MutableMap<String, Decision>) {
+            byId[v.id] = v
+            val channel = channels.match(v)
+            if (channel != null) {
+                target[v.id] = Decision(v.id, Verdict.BLOCK, DecisionSource.CHANNEL, reason = "Blocked channel: $channel")
+                return
+            }
+            val kw = keywords.firstMatch(v.allText)
+            if (kw != null) {
+                target[v.id] = Decision(v.id, Verdict.BLOCK, DecisionSource.KEYWORD, reason = "Keyword: $kw")
+                return
+            }
+            if (!aiOn) {
+                target[v.id] = Decision(v.id, Verdict.ALLOW, DecisionSource.NO_RULES)
+                return
+            }
+            if (!settings.provider.isAiEnabled && !settings.fallbackProvider.isAiEnabled) {
+                target[v.id] = Decision(v.id, Verdict.UNKNOWN, DecisionSource.ERROR, reason = "AI rules require a configured checker", checkerFailed = true)
+                return
+            }
+            val cached = if (bypassCache) null else store.cachedScore(v.id, hash)
+            if (cached != null) {
+                target[v.id] = fromScore(cached, settings.strictness)
+                return
+            }
+            if (v.title.isBlank() && !canCheckThumbnail) {
+                target[v.id] = Decision(v.id, Verdict.UNKNOWN, DecisionSource.ERROR, reason = "No title to check")
+                return
+            }
+            needAi += v
+        }
+
+        // Pass 1: Resolve everything we already know locally (parent overrides, locally stored
+        // metadata, channel/keyword rules, cached AI scores) BEFORE making any oEmbed network call.
+        for (raw in videos) {
+            val parent = store.override(raw.id)
+            if (parent != null) {
+                decisions[raw.id] = Decision(raw.id, parent, DecisionSource.PARENT, reason = "Set by parent")
+                continue
+            }
+            val v = if (raw.title.isBlank()) store.cachedVideoInfo(raw.id)?.mergeInto(raw) ?: raw else raw
+            if (v.title.isBlank()) {
+                // Without metadata we can only decide locally if no channel/keyword blocklist is
+                // active and either AI is off or we already have a cached score for this config.
+                if (!hasLocalBlocklists) {
+                    if (!aiOn) {
+                        byId[v.id] = v
+                        decisions[v.id] = Decision(v.id, Verdict.ALLOW, DecisionSource.NO_RULES)
+                        continue
+                    }
+                    if (!bypassCache && (settings.provider.isAiEnabled || settings.fallbackProvider.isAiEnabled)) {
+                        val cached = store.cachedScore(v.id, hash)
+                        if (cached != null) {
+                            byId[v.id] = v
+                            decisions[v.id] = fromScore(cached, settings.strictness)
+                            continue
+                        }
+                    }
+                }
+                needMetadata += raw
+                continue
+            }
+            evaluateResolved(v, decisions)
+        }
+
         send(videos, decisions)
+
+        // Pass 2: Fetch oEmbed titles only for genuinely unknown blank-title videos.
+        if (needMetadata.isNotEmpty()) {
+            val looked = lookUpTitles(needMetadata)
+            val lookedDecisions = LinkedHashMap<String, Decision>()
+            for (raw in needMetadata) {
+                val v = looked[raw.id]?.mergeInto(raw) ?: raw
+                evaluateResolved(v, lookedDecisions)
+            }
+            send(needMetadata, lookedDecisions)
+        }
+
         if (needAi.isEmpty()) return
 
         val classifier = try { if (settings.provider.isAiEnabled) classifierFactory(settings.provider) else null } catch (e: Exception) { null }
-        val batches = needAi.chunked(batchSize)
+        val batches = if (classifier is DecisionModelClassifier && settings.provider.needsBoundedDecisionState) {
+            try {
+                val rules = if (settings.allowedContent.isBlank()) settings.effectiveRules() else settings.hideRules()
+                val onlyShow = settings.allowedContent.trim()
+                classifier.requestGroups(needAi, rules, onlyShow)
+            } catch (e: Exception) {
+                needAi.chunked(batchSize)
+            }
+        } else {
+            needAi.chunked(batchSize)
+        }
         fun run(batch: List<VideoInfo>) = send(batch, classifyBatch(classifier, batch, settings, hash))
         if (aiPool == null || batches.size == 1) {
             batches.forEach(::run)

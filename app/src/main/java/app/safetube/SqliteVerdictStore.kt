@@ -9,10 +9,21 @@ import app.safetube.core.Score
 import app.safetube.core.Verdict
 import app.safetube.core.VerdictStore
 import app.safetube.core.VideoInfo
+import java.util.concurrent.ConcurrentHashMap
 
 /** On-device cache of decisions, so each video is checked by the AI only once per set of rules. */
 class SqliteVerdictStore(context: Context) :
     SQLiteOpenHelper(context.applicationContext, "verdicts.db", null, 4), VerdictStore {
+
+    private val scoreCache = ConcurrentHashMap<String, Score>()
+    private val overrideCache = ConcurrentHashMap<String, Verdict>()
+    private val overrideMissing = ConcurrentHashMap.newKeySet<String>()
+    private val videoInfoCache = ConcurrentHashMap<String, VideoInfo>()
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+    }
 
     data class HiddenVideo(
         val id: String,
@@ -49,15 +60,29 @@ class SqliteVerdictStore(context: Context) :
     }
 
     private fun rememberVideo(video: VideoInfo) {
+        if (video.title.isNotBlank()) {
+            if (videoInfoCache.size >= MAX_MEM_CACHE) videoInfoCache.clear()
+            videoInfoCache[video.id] = video
+        }
         writableDatabase.insertWithOnConflict("video_metadata", null, ContentValues().apply {
             put("id", video.id); put("title", video.title); put("channel", video.channel)
             put("channelId", video.channelId); put("context", video.context)
         }, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun videoInfo(id: String): VideoInfo? = readableDatabase.rawQuery(
-        "SELECT title, channel, channelId, context FROM video_metadata WHERE id = ?", arrayOf(id)
-    ).use { c -> if (c.moveToFirst()) VideoInfo(id, c.getString(0) ?: "", c.getString(1) ?: "", c.getString(3) ?: "", c.getString(2) ?: "") else null }
+    override fun cachedVideoInfo(id: String): VideoInfo? = videoInfo(id)
+
+    fun videoInfo(id: String): VideoInfo? {
+        videoInfoCache[id]?.let { return it }
+        val found = readableDatabase.rawQuery(
+            "SELECT title, channel, channelId, context FROM video_metadata WHERE id = ?", arrayOf(id)
+        ).use { c -> if (c.moveToFirst()) VideoInfo(id, c.getString(0) ?: "", c.getString(1) ?: "", c.getString(3) ?: "", c.getString(2) ?: "") else null }
+        if (found != null && found.title.isNotBlank()) {
+            if (videoInfoCache.size >= MAX_MEM_CACHE) videoInfoCache.clear()
+            videoInfoCache[id] = found
+        }
+        return found
+    }
 
     private fun createHistory(db: SQLiteDatabase) {
         db.execSQL(
@@ -101,13 +126,23 @@ class SqliteVerdictStore(context: Context) :
         }
     }
 
-    override fun cachedScore(id: String, configHash: String): Score? =
-        readableDatabase.rawQuery("SELECT p, reason FROM scores WHERE id = ? AND hash = ?", arrayOf(id, configHash)).use {
+    override fun cachedScore(id: String, configHash: String): Score? {
+        val key = "$configHash/$id"
+        scoreCache[key]?.let { return it }
+        val found = readableDatabase.rawQuery("SELECT p, reason FROM scores WHERE id = ? AND hash = ?", arrayOf(id, configHash)).use {
             if (it.moveToFirst()) Score(id, it.getDouble(0), it.getString(1) ?: "") else null
         }
+        if (found != null) {
+            if (scoreCache.size >= MAX_MEM_CACHE) scoreCache.clear()
+            scoreCache[key] = found
+        }
+        return found
+    }
 
     override fun saveScore(score: Score, configHash: String, video: VideoInfo) {
         rememberVideo(video)
+        if (scoreCache.size >= MAX_MEM_CACHE) scoreCache.clear()
+        scoreCache["$configHash/${score.id}"] = score
         writableDatabase.insertWithOnConflict(
             "scores", null,
             ContentValues().apply {
@@ -122,18 +157,33 @@ class SqliteVerdictStore(context: Context) :
         )
     }
 
-    override fun override(id: String): Verdict? =
-        readableDatabase.rawQuery("SELECT verdict FROM overrides WHERE id = ?", arrayOf(id)).use {
+    override fun override(id: String): Verdict? {
+        overrideCache[id]?.let { return it }
+        if (overrideMissing.contains(id)) return null
+        val found = readableDatabase.rawQuery("SELECT verdict FROM overrides WHERE id = ?", arrayOf(id)).use {
             if (it.moveToFirst()) Verdict.entries.firstOrNull { v -> v.name == it.getString(0) } else null
         }
+        if (found != null) {
+            if (overrideCache.size >= MAX_MEM_CACHE) overrideCache.clear()
+            overrideCache[id] = found
+        } else {
+            if (overrideMissing.size >= MAX_MEM_CACHE) overrideMissing.clear()
+            overrideMissing.add(id)
+        }
+        return found
+    }
 
     override fun setOverride(id: String, verdict: Verdict?) = setOverride(id, verdict, null)
 
     fun setOverride(id: String, verdict: Verdict?, title: String?, by: String = "parent") {
         if (verdict == null) {
+            overrideCache.remove(id)
+            overrideMissing.add(id)
             writableDatabase.delete("overrides", "id = ?", arrayOf(id))
             return
         }
+        overrideMissing.remove(id)
+        overrideCache[id] = verdict
         writableDatabase.insertWithOnConflict(
             "overrides", null,
             ContentValues().apply {
@@ -198,8 +248,13 @@ class SqliteVerdictStore(context: Context) :
 
     /** Forget AI scores and the hidden list (parent choices are kept). */
     fun clearDecisions() {
+        scoreCache.clear()
         writableDatabase.delete("scores", null, null)
         writableDatabase.delete("hidden", null, null)
+    }
+
+    companion object {
+        private const val MAX_MEM_CACHE = 2000
     }
 
     private fun titleFor(id: String): String? =
