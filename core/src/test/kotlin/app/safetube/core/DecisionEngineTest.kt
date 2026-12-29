@@ -443,7 +443,7 @@ class DecisionEngineTest {
     @Test
     fun `blank-title watch check still calls oEmbed when cached metadata lacks blocked channelId`() {
         val store = InMemoryVerdictStore()
-        val settingsBefore = FilterSettings(rules = "Hide scary", provider = ai)
+        val settingsBefore = FilterSettings(rules = "Hide scary", provider = aiSettings.provider)
         val sparseCard = VideoInfo(bus.id, title = "Cartoon clip", channel = "Sketchy", channelId = "")
         val initial = DecisionEngine(store, { FakeClassifier(mapOf(bus.id to 0.05)) }, metadata = null)
         assertEquals(Verdict.ALLOW, initial.decide(listOf(sparseCard), settingsBefore).single().verdict)
@@ -465,7 +465,7 @@ class DecisionEngineTest {
     @Test
     fun `verdict store metadata merge preserves previously stored channelId`() {
         val store = InMemoryVerdictStore()
-        val hash = FilterSettings(rules = "Hide scary", provider = ai).aiConfigHash()
+        val hash = FilterSettings(rules = "Hide scary", provider = aiSettings.provider).aiConfigHash()
         store.saveScore(Score(bus.id, 0.1, "ok"), hash, VideoInfo(bus.id, "Song", "Good Channel", channelId = "@goodchannel"))
         store.saveScore(Score(bus.id, 0.1, "ok"), hash, VideoInfo(bus.id, "Song", "Good Channel", channelId = ""))
         val cached = store.cachedVideoInfo(bus.id)

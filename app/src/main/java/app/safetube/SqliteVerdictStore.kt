@@ -157,22 +157,24 @@ class SqliteVerdictStore(context: Context) :
         found
     }
 
-    override fun saveScore(score: Score, configHash: String, video: VideoInfo) = cacheLock.write {
-        rememberVideoLocked(video)
-        writableDatabase.insertWithOnConflict(
-            "scores", null,
-            ContentValues().apply {
-                put("id", score.id)
-                put("hash", configHash)
-                put("p", score.p)
-                put("reason", score.reason)
-                put("title", video.title)
-                put("ts", System.currentTimeMillis())
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
-        if (scoreCache.size >= MAX_MEM_CACHE) scoreCache.clear()
-        scoreCache["$configHash/${score.id}"] = score
+    override fun saveScore(score: Score, configHash: String, video: VideoInfo) {
+        cacheLock.write {
+            rememberVideoLocked(video)
+            writableDatabase.insertWithOnConflict(
+                "scores", null,
+                ContentValues().apply {
+                    put("id", score.id)
+                    put("hash", configHash)
+                    put("p", score.p)
+                    put("reason", score.reason)
+                    put("title", video.title)
+                    put("ts", System.currentTimeMillis())
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            if (scoreCache.size >= MAX_MEM_CACHE) scoreCache.clear()
+            scoreCache["$configHash/${score.id}"] = score
+        }
     }
 
     override fun override(id: String): Verdict? = cacheLock.read {
@@ -193,47 +195,50 @@ class SqliteVerdictStore(context: Context) :
 
     override fun setOverride(id: String, verdict: Verdict?) = setOverride(id, verdict, null)
 
-    fun setOverride(id: String, verdict: Verdict?, title: String?, by: String = "parent") = cacheLock.write {
-        if (verdict == null) {
-            writableDatabase.delete("overrides", "id = ?", arrayOf(id))
-            overrideCache.remove(id)
-            if (overrideMissing.size >= MAX_MEM_CACHE) overrideMissing.clear()
-            overrideMissing.add(id)
-            return
+    fun setOverride(id: String, verdict: Verdict?, title: String?, by: String = "parent") {
+        cacheLock.write {
+            if (verdict == null) {
+                writableDatabase.delete("overrides", "id = ?", arrayOf(id))
+                overrideCache.remove(id)
+                if (overrideMissing.size >= MAX_MEM_CACHE) overrideMissing.clear()
+                overrideMissing.add(id)
+                return@write
+            }
+            writableDatabase.insertWithOnConflict(
+                "overrides", null,
+                ContentValues().apply {
+                    put("id", id)
+                    put("verdict", verdict.name)
+                    put("title", title ?: titleFor(id))
+                    put("ts", System.currentTimeMillis())
+                    put("who", by)
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            if (verdict == Verdict.ALLOW) writableDatabase.delete("hidden", "id = ?", arrayOf(id))
+            overrideMissing.remove(id)
+            if (overrideCache.size >= MAX_MEM_CACHE) overrideCache.clear()
+            overrideCache[id] = verdict
         }
-        writableDatabase.insertWithOnConflict(
-            "overrides", null,
-            ContentValues().apply {
-                put("id", id)
-                put("verdict", verdict.name)
-                put("title", title ?: titleFor(id))
-                put("ts", System.currentTimeMillis())
-                put("who", by)
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
-        if (verdict == Verdict.ALLOW) writableDatabase.delete("hidden", "id = ?", arrayOf(id))
-        overrideMissing.remove(id)
-        if (overrideCache.size >= MAX_MEM_CACHE) overrideCache.clear()
-        overrideCache[id] = verdict
     }
 
-    override fun recordHidden(video: VideoInfo, decision: Decision) = cacheLock.write {
-        rememberVideoLocked(video)
-        writableDatabase.insertWithOnConflict(
-            "hidden", null,
-            ContentValues().apply {
-                put("id", video.id)
-                put("title", video.title)
-                put("channel", video.channel)
-                put("reason", decision.reason)
-                put("source", decision.source.name)
-                if (decision.score != null) put("p", decision.score) else putNull("p")
-                put("ts", System.currentTimeMillis())
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
-        Unit
+    override fun recordHidden(video: VideoInfo, decision: Decision) {
+        cacheLock.write {
+            rememberVideoLocked(video)
+            writableDatabase.insertWithOnConflict(
+                "hidden", null,
+                ContentValues().apply {
+                    put("id", video.id)
+                    put("title", video.title)
+                    put("channel", video.channel)
+                    put("reason", decision.reason)
+                    put("source", decision.source.name)
+                    if (decision.score != null) put("p", decision.score) else putNull("p")
+                    put("ts", System.currentTimeMillis())
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+        }
     }
 
     fun recentlyHidden(limit: Int = 100): List<HiddenVideo> =
@@ -268,10 +273,12 @@ class SqliteVerdictStore(context: Context) :
         }
 
     /** Forget AI scores and the hidden list (parent choices are kept). */
-    fun clearDecisions() = cacheLock.write {
-        writableDatabase.delete("scores", null, null)
-        writableDatabase.delete("hidden", null, null)
-        scoreCache.clear()
+    fun clearDecisions() {
+        cacheLock.write {
+            writableDatabase.delete("scores", null, null)
+            writableDatabase.delete("hidden", null, null)
+            scoreCache.clear()
+        }
     }
 
     companion object {

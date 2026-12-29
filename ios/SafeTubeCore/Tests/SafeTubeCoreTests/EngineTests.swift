@@ -787,9 +787,10 @@ final class PerformanceAndParityTests: XCTestCase {
 
     func testBlankTitleWatchCheckCallsOEmbedWhenCachedMetadataLacksBlockedChannelId() {
         let store = InMemoryVerdictStore()
-        let settingsBefore = FilterSettings(rules: "Hide scary", provider: ai)
+        let settingsBefore = FilterSettings(rules: "Hide scary", provider: ProviderConfig(.anthropic, apiKey: "test"))
         let sparseCard = VideoInfo(bus.id, "Cartoon clip", "Sketchy", channelId: "")
-        let initial = DecisionEngine(store, classifierFactory: { _ in FakeClassifier([bus.id: 0.05]) }, metadata: nil)
+        let allowAll = ClosureClassifier { videos, _ in videos.map { Score($0.id, 0.05, "ok") } }
+        let initial = DecisionEngine(store, classifierFactory: { _ in allowAll }, metadata: nil)
         XCTAssertEqual(initial.decide([sparseCard], settingsBefore).first?.verdict, .allow)
 
         var oembedCalls = 0
@@ -799,7 +800,7 @@ final class PerformanceAndParityTests: XCTestCase {
         }
         var settingsAfter = settingsBefore
         settingsAfter.blockedChannels = ["@sketchychannel"]
-        let watchEngine = DecisionEngine(store, classifierFactory: { _ in FakeClassifier([bus.id: 0.05]) }, metadata: fetcher)
+        let watchEngine = DecisionEngine(store, classifierFactory: { _ in allowAll }, metadata: fetcher)
         let d = watchEngine.decide([VideoInfo(bus.id)], settingsAfter).first
         XCTAssertEqual(oembedCalls, 1)
         XCTAssertEqual(d?.verdict, .block)
@@ -808,7 +809,7 @@ final class PerformanceAndParityTests: XCTestCase {
 
     func testVerdictStoreMetadataMergePreservesPreviouslyStoredChannelId() {
         let store = InMemoryVerdictStore()
-        let hash = FilterSettings(rules: "Hide scary", provider: ai).aiConfigHash()
+        let hash = FilterSettings(rules: "Hide scary", provider: ProviderConfig(.anthropic, apiKey: "test")).aiConfigHash()
         store.saveScore(Score(bus.id, 0.1, "ok"), configHash: hash, video: VideoInfo(bus.id, "Song", "Good Channel", channelId: "@goodchannel"))
         store.saveScore(Score(bus.id, 0.1, "ok"), configHash: hash, video: VideoInfo(bus.id, "Song", "Good Channel", channelId: ""))
         XCTAssertEqual(store.cachedVideoInfo(bus.id)?.channelId, "@goodchannel")
