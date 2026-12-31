@@ -19,6 +19,7 @@ class SqliteVerdictStore(context: Context) :
     SQLiteOpenHelper(context.applicationContext, "verdicts.db", null, 4), VerdictStore {
 
     private val cacheLock = ReentrantReadWriteLock()
+    private var mutationEpoch = 0L
     private val scoreCache = ConcurrentHashMap<String, Score>()
     private val overrideCache = ConcurrentHashMap<String, Verdict>()
     private val overrideMissing = ConcurrentHashMap.newKeySet<String>()
@@ -34,8 +35,20 @@ class SqliteVerdictStore(context: Context) :
      * on a background thread while the WebView is still loading YouTube, avoiding cold per-card
      * SQLite reads on Fire tablets.
      */
+    /** Drops in-memory caches (e.g., when ParentActivity modified overrides or cleared decisions). */
+    fun invalidateCache() {
+        cacheLock.write {
+            mutationEpoch++
+            scoreCache.clear()
+            overrideCache.clear()
+            overrideMissing.clear()
+            videoInfoCache.clear()
+        }
+    }
+
     fun warmUp(configHash: String) {
         try {
+            val startEpoch = cacheLock.read { mutationEpoch }
             val db = readableDatabase
             val loadedOverrides = ArrayList<Pair<String, Verdict>>()
             db.rawQuery("SELECT id, verdict FROM overrides LIMIT ?", arrayOf(WARMUP_LIMIT.toString())).use { c ->
@@ -70,6 +83,7 @@ class SqliteVerdictStore(context: Context) :
                 }
             }
             cacheLock.write {
+                if (mutationEpoch != startEpoch) return
                 for ((id, verdict) in loadedOverrides) {
                     if (overrideCache.size >= MAX_MEM_CACHE) break
                     if (!overrideMissing.contains(id)) overrideCache.putIfAbsent(id, verdict)
@@ -218,6 +232,7 @@ class SqliteVerdictStore(context: Context) :
 
     override fun saveScore(score: Score, configHash: String, video: VideoInfo) {
         cacheLock.write {
+            mutationEpoch++
             rememberVideoLocked(video)
             writableDatabase.insertWithOnConflict(
                 "scores", null,
@@ -256,6 +271,7 @@ class SqliteVerdictStore(context: Context) :
 
     fun setOverride(id: String, verdict: Verdict?, title: String?, by: String = "parent") {
         cacheLock.write {
+            mutationEpoch++
             if (verdict == null) {
                 writableDatabase.delete("overrides", "id = ?", arrayOf(id))
                 overrideCache.remove(id)
@@ -334,6 +350,7 @@ class SqliteVerdictStore(context: Context) :
     /** Forget AI scores and the hidden list (parent choices are kept). */
     fun clearDecisions() {
         cacheLock.write {
+            mutationEpoch++
             writableDatabase.delete("scores", null, null)
             writableDatabase.delete("hidden", null, null)
             scoreCache.clear()

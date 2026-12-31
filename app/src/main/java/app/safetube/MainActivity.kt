@@ -159,8 +159,9 @@ class MainActivity : Activity() {
                 runCatching { java.net.URI(settings.provider.baseUrl).host }.getOrNull()
             app.safetube.core.ProviderType.NONE -> null
         }
+        val localStore = store
         aiPool.execute {
-            store.warmUp(hash)
+            localStore.warmUp(hash)
             if (!host.isNullOrBlank()) {
                 runCatching { java.net.InetAddress.getByName(host) }
             }
@@ -188,6 +189,7 @@ class MainActivity : Activity() {
         if (prefs.version != seenVersion) {
             // Settings changed: the page forgets its decisions and re-checks what's on screen.
             seenVersion = prefs.version
+            store.invalidateCache()
             bridge.settingsChanged()
             if (applyRestrictedMode()) {
                 webView.reload()

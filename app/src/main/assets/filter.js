@@ -689,8 +689,9 @@
    * changed) is looked at afresh; cards nest, so every card around the link is cleared.
    */
   var IGNORED_TAGS = {
-    SCRIPT: 1, STYLE: 1, LINK: 1, META: 1, IMG: 1, SVG: 1, PATH: 1,
-    CIRCLE: 1, RECT: 1, G: 1, SOURCE: 1, TRACK: 1, BR: 1, HR: 1
+    SCRIPT: 1, STYLE: 1, LINK: 1, META: 1, IMG: 1, SOURCE: 1, TRACK: 1, BR: 1, HR: 1,
+    SVG: 1, PATH: 1, CIRCLE: 1, RECT: 1, G: 1,
+    svg: 1, path: 1, circle: 1, rect: 1, g: 1
   };
   var OWN_IDS = { 'st-style': 1, 'st-overlay': 1, 'st-ring': 1, 'st-sheet': 1, 'st-sheet-bg': 1 };
 
@@ -722,6 +723,12 @@
             dirty.push(outer);
           }
           dirty.push(n);
+        }
+        if (!relevant && r.removedNodes && r.removedNodes.length) {
+          for (var k = 0; k < r.removedNodes.length; k++) {
+            var rem = r.removedNodes[k];
+            if (rem.id === 'st-style' || rem.id === 'st-overlay') { relevant = true; break; }
+          }
         }
       }
       if (dirty && dirty.length > 300) dirty = null; // a whole new page: one sweep is cheaper
