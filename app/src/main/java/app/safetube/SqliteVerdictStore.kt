@@ -19,6 +19,7 @@ class SqliteVerdictStore(context: Context) :
     SQLiteOpenHelper(context.applicationContext, "verdicts.db", null, 4), VerdictStore {
 
     private val cacheLock = ReentrantReadWriteLock()
+    private var mutationEpoch = 0L
     private val scoreCache = ConcurrentHashMap<String, Score>()
     private val overrideCache = ConcurrentHashMap<String, Verdict>()
     private val overrideMissing = ConcurrentHashMap.newKeySet<String>()
@@ -27,6 +28,78 @@ class SqliteVerdictStore(context: Context) :
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()
+    }
+
+    /**
+     * Preloads overrides, recent scores for the active rules, and recent video metadata into RAM
+     * on a background thread while the WebView is still loading YouTube, avoiding cold per-card
+     * SQLite reads on Fire tablets.
+     */
+    /** Drops in-memory caches (e.g., when ParentActivity modified overrides or cleared decisions). */
+    fun invalidateCache() {
+        cacheLock.write {
+            mutationEpoch++
+            scoreCache.clear()
+            overrideCache.clear()
+            overrideMissing.clear()
+            videoInfoCache.clear()
+        }
+    }
+
+    fun warmUp(configHash: String) {
+        try {
+            val startEpoch = cacheLock.read { mutationEpoch }
+            val db = readableDatabase
+            val loadedOverrides = ArrayList<Pair<String, Verdict>>()
+            db.rawQuery("SELECT id, verdict FROM overrides LIMIT ?", arrayOf(WARMUP_LIMIT.toString())).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val verdict = Verdict.entries.firstOrNull { v -> v.name == c.getString(1) } ?: continue
+                    loadedOverrides += id to verdict
+                }
+            }
+            val loadedScores = ArrayList<Pair<String, Score>>()
+            db.rawQuery(
+                "SELECT id, p, reason FROM scores WHERE hash = ? ORDER BY ts DESC LIMIT ?",
+                arrayOf(configHash, WARMUP_LIMIT.toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    loadedScores += "$configHash/$id" to Score(id, c.getDouble(1), c.getString(2) ?: "")
+                }
+            }
+            val loadedInfo = ArrayList<Pair<String, VideoInfo>>()
+            db.rawQuery(
+                "SELECT id, title, channel, channelId, context FROM video_metadata LIMIT ?",
+                arrayOf(WARMUP_LIMIT.toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val title = c.getString(1) ?: ""
+                    if (title.isBlank()) continue
+                    loadedInfo += id to VideoInfo(
+                        id, title, c.getString(2) ?: "", c.getString(4) ?: "", c.getString(3) ?: "",
+                    )
+                }
+            }
+            cacheLock.write {
+                if (mutationEpoch != startEpoch) return
+                for ((id, verdict) in loadedOverrides) {
+                    if (overrideCache.size >= MAX_MEM_CACHE) break
+                    if (!overrideMissing.contains(id)) overrideCache.putIfAbsent(id, verdict)
+                }
+                for ((key, score) in loadedScores) {
+                    if (scoreCache.size >= MAX_MEM_CACHE) break
+                    scoreCache.putIfAbsent(key, score)
+                }
+                for ((id, info) in loadedInfo) {
+                    if (videoInfoCache.size >= MAX_MEM_CACHE) break
+                    videoInfoCache.putIfAbsent(id, info)
+                }
+            }
+        } catch (_: Exception) {
+            // Warm-up is purely an optimization; normal lazy reads remain authoritative.
+        }
     }
 
     data class HiddenVideo(
@@ -159,6 +232,7 @@ class SqliteVerdictStore(context: Context) :
 
     override fun saveScore(score: Score, configHash: String, video: VideoInfo) {
         cacheLock.write {
+            mutationEpoch++
             rememberVideoLocked(video)
             writableDatabase.insertWithOnConflict(
                 "scores", null,
@@ -197,6 +271,7 @@ class SqliteVerdictStore(context: Context) :
 
     fun setOverride(id: String, verdict: Verdict?, title: String?, by: String = "parent") {
         cacheLock.write {
+            mutationEpoch++
             if (verdict == null) {
                 writableDatabase.delete("overrides", "id = ?", arrayOf(id))
                 overrideCache.remove(id)
@@ -275,6 +350,7 @@ class SqliteVerdictStore(context: Context) :
     /** Forget AI scores and the hidden list (parent choices are kept). */
     fun clearDecisions() {
         cacheLock.write {
+            mutationEpoch++
             writableDatabase.delete("scores", null, null)
             writableDatabase.delete("hidden", null, null)
             scoreCache.clear()
@@ -283,6 +359,7 @@ class SqliteVerdictStore(context: Context) :
 
     companion object {
         private const val MAX_MEM_CACHE = 2000
+        private const val WARMUP_LIMIT = 1000
     }
 
     private fun titleFor(id: String): String? =
