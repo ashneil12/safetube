@@ -39,6 +39,7 @@ class FilterBridge(
     private val main = Handler(Looper.getMainLooper())
     private val pool: ExecutorService = Executors.newFixedThreadPool(2)
     private val priorityPool: ExecutorService = Executors.newFixedThreadPool(2)
+    private val prefetchPool: ExecutorService = Executors.newSingleThreadExecutor()
 
     /** Host of the page currently loaded, kept up to date by the activity. */
     @Volatile var currentHost: String = ""
@@ -106,6 +107,10 @@ class FilterBridge(
     /** Fast lane for the active watch-page video: never queues behind feed or look-ahead batches. */
     @JavascriptInterface
     fun submitPriority(json: String) = submitInternal(json, priorityPool, priorityEngine)
+
+    /** Lower-concurrency lane for offscreen look-ahead cards so they never starve visible cards. */
+    @JavascriptInterface
+    fun submitPrefetch(json: String) = submitInternal(json, prefetchPool, engine)
 
     private fun submitInternal(json: String, executor: ExecutorService, activeEngine: DecisionEngine) {
         // Only YouTube pages may ask; the WebView never loads anything else, but be sure.
@@ -212,6 +217,7 @@ class FilterBridge(
     fun shutdown() {
         pool.shutdownNow()
         priorityPool.shutdownNow()
+        prefetchPool.shutdownNow()
     }
 
     private fun parse(json: String): List<VideoInfo> = try {

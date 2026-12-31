@@ -310,7 +310,11 @@ class MainActivity : Activity() {
         }
 
         override fun onPageCommitVisible(view: WebView, url: String?) {
-            if (!documentStartSupported) injectScript(view)
+            if (documentStartSupported) {
+                cover.visibility = View.GONE
+            } else {
+                injectScript(view)
+            }
         }
 
         override fun onPageFinished(view: WebView, url: String?) {

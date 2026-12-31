@@ -59,4 +59,49 @@ module.exports = async function priorityTests({ browser, base, filter, check }) 
     pendingState === 'pending' && unch.length === 1 && unch[0].items[0].id === 'UNCHECKED99');
 
   await page.close();
+
+  // Offscreen look-ahead cards route to submitPrefetch when available so they never starve
+  // on-screen visible cards on the primary submit lane.
+  const pfPage = await browser.newPage({ viewport: { width: 412, height: 915 } });
+  await pfPage.addInitScript(() => {
+    window.__visibleBatches = [];
+    window.__prefetchBatches = [];
+    window.SafeTubeAndroid = {
+      config: () => JSON.stringify({ hideShorts: true }),
+      submit: (json) => window.__visibleBatches.push(JSON.parse(json)),
+      submitPrefetch: (json) => window.__prefetchBatches.push(JSON.parse(json)),
+      submitPriority: () => {},
+    };
+  });
+  await pfPage.addInitScript(filter);
+  await pfPage.goto(base + '/demand');
+  await pfPage.waitForTimeout(220);
+  const split = await pfPage.evaluate(() => ({
+    visible: window.__visibleBatches.flat().map((v) => v.id),
+    prefetch: window.__prefetchBatches.flat().map((v) => v.id),
+  }));
+  check('offscreen look-ahead cards isolate onto submitPrefetch without crowding visible submit',
+    split.visible.includes('WHEELSBUS01') &&
+    !split.visible.includes('RESIZE00001') &&
+    split.prefetch.includes('RESIZE00001'));
+
+  const idChecks = await pfPage.evaluate(() => {
+    const f = window.__safetube.idFromUrl;
+    return [
+      f('/watch?v=WHEELSBUS01') === 'WHEELSBUS01',
+      f('/watch?list=PL123&v=WHEELSBUS01&t=5') === 'WHEELSBUS01',
+      f('/watch?v=FIRSTVIDEO1&v=SECONDVID02') === 'FIRSTVIDEO1',
+      f('/watch?v=bad&v=ALLOWED0002') === null,
+      f('https://evil.com?x=youtube.com/watch?v=ALLOWED0002') === null,
+      f('https://m.youtube.com/watch?v=WHEELSBUS01#frag') === 'WHEELSBUS01',
+      f('/shorts/SHORTVID001') === 'SHORTVID001',
+      f('/embed/EMBEDVID001?autoplay=1') === 'EMBEDVID001',
+      f('https://youtu.be/YOUTUBEV001') === 'YOUTUBEV001',
+      f('/watch?v=TOO_LONG_12345') === null,
+      f('/channel/UC1234567890') === null,
+    ].every(Boolean);
+  });
+  check('fast-path idFromUrl preserves exact YouTube URL parsing across formats', idChecks);
+
+  await pfPage.close();
 };

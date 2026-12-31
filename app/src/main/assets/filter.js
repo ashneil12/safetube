@@ -40,12 +40,24 @@
     return found;
   }
 
-  function pruneAds(o) {
-    if (!o || typeof o !== 'object') return o;
+  function pruneAdsChanged(o) {
+    if (!o || typeof o !== 'object') return false;
     var found = pruneAdsTarget(o);
     if (o.playerResponse && pruneAdsTarget(o.playerResponse)) found = true;
     if (found) log('removed ads from player data');
+    return found;
+  }
+
+  function pruneAds(o) {
+    pruneAdsChanged(o);
     return o;
+  }
+
+  function hasAdKeyText(text) {
+    return text.indexOf('adPlacements') !== -1 ||
+      text.indexOf('adSlots') !== -1 ||
+      text.indexOf('playerAds') !== -1 ||
+      text.indexOf('adBreakHeartbeatParams') !== -1;
   }
 
   function installAdBlock() {
@@ -73,9 +85,10 @@
         return p.then(function (res) {
           if (!res.ok) return res;
           return res.clone().text().then(function (text) {
+            if (!hasAdKeyText(text)) return res;
             var data;
             try { data = parse(text); } catch (e) { return res; }
-            pruneAds(data);
+            if (!pruneAdsChanged(data)) return res;
             var headers = new Headers(res.headers);
             headers.delete('content-length');
             headers.delete('content-encoding');
@@ -87,7 +100,9 @@
 
     // Belt and braces: if an ad starts anyway, mute it, run it to the end and press Skip.
     var mutedForAd = null;
+    var videoEls = document.getElementsByTagName('video');
     setInterval(function () {
+      if (document.hidden || videoEls.length === 0) return;
       var player = document.querySelector('.html5-video-player');
       var video = player && player.querySelector('video');
       if (!video) return;
@@ -117,7 +132,7 @@
     'ytd-playlist-video-renderer', 'ytd-playlist-panel-video-renderer', 'ytd-reel-item-renderer',
     'ytd-movie-renderer', 'ytd-endscreen-element-renderer',
     // newer shared components
-    'yt-lockup-view-model', 'ytm-shorts-lockup-view-model',
+    'yt-lockup-view-model',
     // end-of-video suggestions inside the player
     '.ytp-videowall-still', '.ytp-ce-element', '.ytp-autonav-endscreen-upnext-container'
   ];
@@ -179,6 +194,7 @@
   var visibleTimer = null;
   var prefetchTimer = null;
   var scanScheduled = false;
+  var fullScanPending = false;
   var viewportScanTimer = null;
   // Check ahead of the scroll: this many screens below and one above. Videos are asked about
   // while the child is still looking at the ones before them, so they appear already checked.
@@ -267,8 +283,16 @@
 
   // ---------------------------------------------------------------- ids and metadata
 
+  var FAST_WATCH_RE = /^(?:https?:\/\/[^/?#]*youtube\.com)?\/watch\?(?:[^#]*?&)?v=([A-Za-z0-9_-]{11})(?:&|#|$)/;
+  var FAST_PATH_RE = /^(?:https?:\/\/[^/?#]*youtube\.com)?\/(?:shorts|watch|live|embed|v)\/([A-Za-z0-9_-]{11})(?:[/?#]|$)/;
+
   function idFromUrl(href) {
-    if (!href) return null;
+    if (!href || typeof href !== 'string') return null;
+    var vIdx = href.indexOf('v=');
+    if (vIdx === -1 || vIdx === href.lastIndexOf('v=')) {
+      var fm = FAST_WATCH_RE.exec(href) || FAST_PATH_RE.exec(href);
+      if (fm) return fm[1];
+    }
     var u;
     try { u = new URL(href, location.href); } catch (e) { return null; }
     var id = null;
@@ -421,7 +445,7 @@
     prefetchTimer = setTimeout(flushPrefetch, 90);
   }
 
-  function sendBatch(batch, priority) {
+  function sendBatch(batch, priority, prefetch) {
     if (!batch.length) return;
     var now = Date.now();
     for (var i = 0; i < batch.length; i++) {
@@ -433,6 +457,7 @@
       try {
         var payload = JSON.stringify(batch);
         if (priority && bridge.submitPriority) bridge.submitPriority(payload);
+        else if (prefetch && bridge.submitPrefetch) bridge.submitPrefetch(payload);
         else bridge.submit(payload);
       } catch (e) { log('submit failed ' + e); }
     } else if (window.__safetubeTestBridge) {
@@ -497,7 +522,7 @@
     prefetchTimer = null;
     var map = queuedPrefetch;
     queuedPrefetch = Object.create(null);
-    sendBatch(collectActiveBatch(map, true), false);
+    sendBatch(collectActiveBatch(map, true), false, true);
   }
 
   // ---------------------------------------------------------------- scanning
@@ -573,8 +598,20 @@
     checkWatchPage();
   }
 
+  var lastViewportKey = '';
+
+  function hasDuePending(now) {
+    for (var id in retryAt) {
+      if (retryAt[id] <= now) return true;
+    }
+    for (var fid in inFlight) {
+      if (now - inFlight[fid] >= INFLIGHT_TIMEOUT_MS) return true;
+    }
+    return false;
+  }
+
   /** Lightweight demand scan for scroll, resize, and periodic check: skips already-decided cards. */
-  function scanViewport() {
+  function scanViewport(forcePending) {
     if (!document.documentElement) return;
     installStyle();
     if (aiUnavailable) { lockPage(); }
@@ -583,11 +620,16 @@
     for (var i = 0; i < newCards.length; i++) scanCard(newCards[i], pending);
     var newLinks = document.querySelectorAll(NEW_LINK_SEL);
     for (var j = 0; j < newLinks.length; j++) scanLink(newLinks[j], pending);
-    var waiting = document.querySelectorAll('[data-st="pending"]');
-    for (var k = 0; k < waiting.length; k++) {
-      var el = waiting[k];
-      if (el.matches(CARD_SEL)) scanCard(el, pending);
-      else if (el.matches(VIDEO_LINK_SEL)) scanLink(el, pending);
+    var vpKey = (window.scrollX || 0) + ',' + (window.scrollY || 0) + ',' +
+      (window.innerWidth || 0) + ',' + (window.innerHeight || 0);
+    if (forcePending !== false || vpKey !== lastViewportKey || hasDuePending(Date.now())) {
+      lastViewportKey = vpKey;
+      var waiting = document.querySelectorAll('[data-st="pending"]');
+      for (var k = 0; k < waiting.length; k++) {
+        var el = waiting[k];
+        if (el.matches(CARD_SEL)) scanCard(el, pending);
+        else if (el.matches(VIDEO_LINK_SEL)) scanLink(el, pending);
+      }
     }
     flushPendingCandidates(pending);
     checkWatchPage();
@@ -621,10 +663,15 @@
   // Elements added or changed since the last scan; null means "look everywhere".
   var dirty = [];
 
-  function scheduleScan() {
+  function scheduleScan(full) {
+    if (full) fullScanPending = true;
     if (scanScheduled) return;
     scanScheduled = true;
-    (window.requestAnimationFrame || setTimeout)(function () { scan(false); }, 16);
+    (window.requestAnimationFrame || setTimeout)(function () {
+      var doFull = fullScanPending;
+      fullScanPending = false;
+      scan(doFull);
+    }, 16);
   }
 
   // Scroll events also bubble from YouTube's nested lists. Coalesce bursts into at
@@ -876,6 +923,18 @@
   var holdStart = null;
   var suppressClickUntil = 0;
 
+  function videoIdUnder(target) {
+    if (!target || !target.closest) return null;
+    if (target.closest(WATCH_INFO_SEL)) return currentWatchId();
+    var card = target.closest(CARD_SEL);
+    if (card) {
+      var cid = card.getAttribute('data-st-id');
+      if (cid) return cid;
+    }
+    var link = card ? cardVideoLink(card) : target.closest(VIDEO_LINK_SEL);
+    return link ? idFromUrl(link.getAttribute('href')) : null;
+  }
+
   function videoUnder(target) {
     if (!target || !target.closest) return null;
     if (target.closest(WATCH_INFO_SEL)) return currentVideo();
@@ -916,12 +975,15 @@
 
   document.addEventListener('touchstart', function (e) {
     if (!cfg.blockMenu || e.touches.length !== 1) return;
-    var video = videoUnder(e.target);
-    if (!video || verdicts[video.id] !== 'allow') return;
+    var target = e.target;
+    var id = videoIdUnder(target);
+    if (!id || verdicts[id] !== 'allow') return;
     var t = e.touches[0];
     holdStart = { x: t.clientX, y: t.clientY };
     holdTimer = setTimeout(function () {
       holdTimer = null;
+      var video = videoUnder(target);
+      if (!video || video.id !== id || verdicts[video.id] !== 'allow') return;
       suppressClickUntil = Date.now() + 800;
       openSheet(video);
     }, HOLD_MS);
@@ -1130,6 +1192,7 @@
     if (!keys.length) return;
     var now = Date.now();
     var anyDecided = false;
+    var anyBlocked = false;
     for (var k = 0; k < keys.length; k++) {
       var id = keys[k];
       var v = result[id];
@@ -1138,6 +1201,7 @@
       if (v === 'allow' || v === 'block') {
         verdicts[id] = v;
         anyDecided = true;
+        if (v === 'block') anyBlocked = true;
         if (aiUnavailable) retryAt[id] = now + RETRY_MS;
         else delete retryAt[id];
       } else {
@@ -1151,6 +1215,11 @@
         var wid = waiting[i].getAttribute('data-st-id');
         if (wid && result[wid]) mark(waiting[i], wid);
       }
+      if (anyBlocked) {
+        // Blocked cards collapse via display:none, which can pull lower pending cards into view.
+        lastViewportKey = '';
+        scheduleViewportScan();
+      }
     }
     checkWatchPage();
   }
@@ -1159,6 +1228,7 @@
   function reset(newCfg) {
     verdicts = Object.create(null);
     retryAt = Object.create(null);
+    lastViewportKey = '';
     inFlight = Object.create(null);
     priorityInFlight = Object.create(null);
     queuedPriority = Object.create(null);
@@ -1194,7 +1264,14 @@
   window.addEventListener('scroll', scheduleViewportScan, true);
   window.addEventListener('resize', scheduleViewportScan, true);
   ['yt-navigate-start', 'yt-navigate-finish', 'state-navigatestart', 'state-navigateend', 'popstate', 'hashchange']
-    .forEach(function (ev) { window.addEventListener(ev, function () { scan(); }, true); });
+    .forEach(function (ev) {
+      window.addEventListener(ev, function () {
+        checkWatchPage();
+        lastViewportKey = '';
+        dirty = null;
+        scheduleScan(true);
+      }, true);
+    });
   ['pushState', 'replaceState'].forEach(function (fn) {
     var orig = history[fn];
     history[fn] = function () {
@@ -1212,7 +1289,7 @@
     };
   });
   // Belt and braces: YouTube sometimes swaps content without mutations we can see.
-  setInterval(function () { if (!document.hidden) scan(); }, 1500);
+  setInterval(function () { if (!document.hidden) scanViewport(false); }, 1500);
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { scan(); });
   scan();
 })();
