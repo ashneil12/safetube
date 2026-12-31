@@ -86,6 +86,7 @@ class MainActivity : Activity() {
             openParent()
         }
         applyRestrictedMode()
+        warmUpBackground()
         if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) webView.loadUrl(startUrl())
     }
 
@@ -143,6 +144,27 @@ class MainActivity : Activity() {
 
         webView.webViewClient = Client()
         webView.webChromeClient = Chrome()
+    }
+
+    /** Pre-warms SQLite caches and resolves the AI provider's DNS off the UI thread while YouTube loads. */
+    private fun warmUpBackground() {
+        val settings = prefs.filterSettings()
+        val hash = settings.aiConfigHash()
+        val host = when (settings.provider.type) {
+            app.safetube.core.ProviderType.OPENROUTER_DECISIONS,
+            app.safetube.core.ProviderType.JEV -> "openrouter.ai"
+            app.safetube.core.ProviderType.CLEF -> "api.cloudflare.com"
+            app.safetube.core.ProviderType.ANTHROPIC -> "api.anthropic.com"
+            app.safetube.core.ProviderType.OPENAI_COMPATIBLE ->
+                runCatching { java.net.URI(settings.provider.baseUrl).host }.getOrNull()
+            app.safetube.core.ProviderType.NONE -> null
+        }
+        aiPool.execute {
+            store.warmUp(hash)
+            if (!host.isNullOrBlank()) {
+                runCatching { java.net.InetAddress.getByName(host) }
+            }
+        }
     }
 
     /** Where the child was, if they left recently; otherwise YouTube's home page. */

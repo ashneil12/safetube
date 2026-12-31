@@ -29,6 +29,65 @@ class SqliteVerdictStore(context: Context) :
         db.enableWriteAheadLogging()
     }
 
+    /**
+     * Preloads overrides, recent scores for the active rules, and recent video metadata into RAM
+     * on a background thread while the WebView is still loading YouTube, avoiding cold per-card
+     * SQLite reads on Fire tablets.
+     */
+    fun warmUp(configHash: String) {
+        try {
+            val db = readableDatabase
+            val loadedOverrides = ArrayList<Pair<String, Verdict>>()
+            db.rawQuery("SELECT id, verdict FROM overrides LIMIT ?", arrayOf(WARMUP_LIMIT.toString())).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val verdict = Verdict.entries.firstOrNull { v -> v.name == c.getString(1) } ?: continue
+                    loadedOverrides += id to verdict
+                }
+            }
+            val loadedScores = ArrayList<Pair<String, Score>>()
+            db.rawQuery(
+                "SELECT id, p, reason FROM scores WHERE hash = ? ORDER BY ts DESC LIMIT ?",
+                arrayOf(configHash, WARMUP_LIMIT.toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    loadedScores += "$configHash/$id" to Score(id, c.getDouble(1), c.getString(2) ?: "")
+                }
+            }
+            val loadedInfo = ArrayList<Pair<String, VideoInfo>>()
+            db.rawQuery(
+                "SELECT id, title, channel, channelId, context FROM video_metadata LIMIT ?",
+                arrayOf(WARMUP_LIMIT.toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val title = c.getString(1) ?: ""
+                    if (title.isBlank()) continue
+                    loadedInfo += id to VideoInfo(
+                        id, title, c.getString(2) ?: "", c.getString(4) ?: "", c.getString(3) ?: "",
+                    )
+                }
+            }
+            cacheLock.write {
+                for ((id, verdict) in loadedOverrides) {
+                    if (overrideCache.size >= MAX_MEM_CACHE) break
+                    if (!overrideMissing.contains(id)) overrideCache.putIfAbsent(id, verdict)
+                }
+                for ((key, score) in loadedScores) {
+                    if (scoreCache.size >= MAX_MEM_CACHE) break
+                    scoreCache.putIfAbsent(key, score)
+                }
+                for ((id, info) in loadedInfo) {
+                    if (videoInfoCache.size >= MAX_MEM_CACHE) break
+                    videoInfoCache.putIfAbsent(id, info)
+                }
+            }
+        } catch (_: Exception) {
+            // Warm-up is purely an optimization; normal lazy reads remain authoritative.
+        }
+    }
+
     data class HiddenVideo(
         val id: String,
         val title: String,
@@ -283,6 +342,7 @@ class SqliteVerdictStore(context: Context) :
 
     companion object {
         private const val MAX_MEM_CACHE = 2000
+        private const val WARMUP_LIMIT = 1000
     }
 
     private fun titleFor(id: String): String? =

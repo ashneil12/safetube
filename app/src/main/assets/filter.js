@@ -688,7 +688,14 @@
    * Look only where YouTube changed something. A card reused for a different video (its link
    * changed) is looked at afresh; cards nest, so every card around the link is cleared.
    */
+  var IGNORED_TAGS = {
+    SCRIPT: 1, STYLE: 1, LINK: 1, META: 1, IMG: 1, SVG: 1, PATH: 1,
+    CIRCLE: 1, RECT: 1, G: 1, SOURCE: 1, TRACK: 1, BR: 1, HR: 1
+  };
+  var OWN_IDS = { 'st-style': 1, 'st-overlay': 1, 'st-ring': 1, 'st-sheet': 1, 'st-sheet-bg': 1 };
+
   function onMutations(records) {
+    var relevant = false;
     for (var i = 0; i < records.length; i++) {
       var r = records[i];
       if (r.type === 'attributes') {
@@ -700,10 +707,14 @@
           top = card;
         }
         if (dirty) dirty.push(top);
-      } else if (dirty) {
+        relevant = true;
+      } else {
         for (var j = 0; j < r.addedNodes.length; j++) {
           var n = r.addedNodes[j];
           if (n.nodeType !== 1) continue;
+          if (IGNORED_TAGS[n.tagName] || (n.id && OWN_IDS[n.id])) continue;
+          relevant = true;
+          if (!dirty) continue;
           // A new link inside an existing card can change which video that card is.
           var outer = n.parentElement && n.parentElement.closest(CARD_SEL);
           if (outer && n.querySelector && (n.matches(VIDEO_LINK_SEL) || n.querySelector(VIDEO_LINK_SEL))) {
@@ -715,7 +726,7 @@
       }
       if (dirty && dirty.length > 300) dirty = null; // a whole new page: one sweep is cheaper
     }
-    scheduleScan();
+    if (relevant) scheduleScan();
   }
 
   // ---------------------------------------------------------------- the video being watched
